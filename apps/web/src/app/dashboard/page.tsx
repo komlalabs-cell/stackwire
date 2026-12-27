@@ -1217,6 +1217,10 @@ export default function DeveloperDashboardPage() {
                         { slug: 'store', name: 'Store & Classifieds', desc: 'Catalog items, orders & reviews' },
                         { slug: 'chat', name: 'Realtime Chat', desc: 'Chat rooms & persistent messages' },
                         { slug: 'quiz', name: 'Weekly Quiz (18+)', desc: 'Rounds, MCQ images, locked answers & leaderboard' },
+                        { slug: 'booking', name: 'Appointments & Booking', desc: 'Services, providers & scheduled appointments' },
+                        { slug: 'crm', name: 'Sales CRM & Tickets', desc: 'Leads, pipelines & customer support tickets' },
+                        { slug: 'blog', name: 'Blog, News & CMS', desc: 'Articles, comments & newsletter subscribers' },
+                        { slug: 'restaurant', name: 'Menu & Delivery', desc: 'Menu catalog & food delivery orders' },
                       ].map((bp) => (
                         <div key={bp.slug} className={`flex flex-col justify-between rounded-xl border p-4 ${t.subcard}`}>
                           <div>

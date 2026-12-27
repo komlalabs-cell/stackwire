@@ -189,18 +189,52 @@ export function registerAiRoutes(
       .map((p) => `- ${p.name} (${p.category}): A$${p.price_aud} / ₹${p.price} — ${p.description}`)
       .join('\n');
 
+    const knowledgeBase = `
+About ${settings?.brand_name ?? 'Stackwire'}:
+- Philosophy: Everyone can build websites and apps today. Stackwire handles the boring backend work — security headers, rate limiting, access policies (RLS), SEO-ready setup, PostgreSQL databases, user auth, backups, file storage, and payment flows — at an affordable rate so creators can focus on design and the creative work they love.
+- 9 One-Click Backend Blueprints:
+  1. lms (Coaching LMS & CBT Exams: courses, lessons, enrollments, exams, submissions)
+  2. erp (Business & School ERP: students, staff, invoices, attendance, inventory)
+  3. store (E-Commerce & Classifieds: catalog items, orders, reviews)
+  4. chat (Realtime Chat & Messaging: rooms, messages)
+  5. quiz (18+ Weekly Election/Campaign Quiz: rounds, MCQ images, locked answer keys, participants, submissions)
+  6. booking (Appointments & Booking: services, providers, appointments)
+  7. crm (Sales CRM & Tickets: leads, support tickets)
+  8. blog (Blog, News & CMS: posts, comments, subscribers)
+  9. restaurant (Menu & Delivery Orders: menu items, food orders)
+- AI Plugin & Developer Endpoints: /v1/mcp (MCP server), /v1/mcp/manifest, /.well-known/ai-plugin.json, /v1/openapi.json, /llms.txt. Works with Antigravity, Cursor, Claude Desktop, Codex, ChatGPT, and Gemini.
+- Security: scrypt salted password hashing, private (service_only) default for new tables, RLS policy editor, HSTS & security headers, 20 req/min brute-force auth rate limit, automated daily backup snapshots (rolling 7 days) with 1-click Restore.
+- Pricing:
+  - Free Starter: $0/mo (3 projects, 14-day inactivity window, 500 MB DB, 1 GB storage, AI MCP)
+  - Pro Plan: $19/mo (unlimited projects, never pauses, daily backups, priority AI)
+  - Custom / Dedicated: $49+/mo (dedicated VPS/cloud cluster, white-label Studio)
+- Payments: India (UPI & QR with UTR confirmation), Australia (PayID to bank account), and Stripe.
+- Live Hosting note: Runs on Vercel + Neon Postgres. For heavy instant WebSocket chat at scale, apps/api includes a Dockerfile for VPS / Railway / Hostinger KVM VPS.
+- Honest note: Stackwire is an Early Access / Beta developer & business backend platform built for vibe coders, small businesses, and agencies.
+`.trim();
+
     if (!settings?.ai_api_key) {
-      return reply.send({
-        mode: 'catalog-fallback',
-        reply: `Welcome to ${settings?.brand_name ?? 'NexaCloud IT'}! We offer:\n${catalogText}\nFor custom quotes, contact ${settings?.support_email ?? 'support@nexacloud.local'}.`,
-      });
+      const q = parsed.data.message.toLowerCase();
+      let answer = `Welcome to ${settings?.brand_name ?? 'Stackwire'}! Everyone can build today — we handle the boring backend work (security, SEO, databases, auth, backups, payments) so you can focus on design.\n\nWe include 9 one-click blueprints: LMS & CBT, ERP, Store/Classifieds, Chat, Weekly Quiz (18+), Booking, CRM, Blog/CMS, and Restaurant Delivery.`;
+      if (q.includes('price') || q.includes('cost') || q.includes('plan') || q.includes('free')) {
+        answer = `Plans: Free Starter is $0/mo (3 projects, 14-day window). Pro is $19/mo (unlimited projects, never pauses, daily backups). Custom/Dedicated starts at $49+/mo. We also offer AU PayID and India UPI/QR payments on storefront orders.\n\nServices:\n${catalogText}`;
+      } else if (q.includes('security') || q.includes('safe') || q.includes('hack')) {
+        answer = `Security is handled out of the box: salted scrypt password hashing, new tables default to Private (service_only), editable RLS policies, HSTS & security headers, brute-force rate limiting on auth routes, and rolling 7-day backup snapshots with 1-click Restore.`;
+      } else if (q.includes('ai') || q.includes('mcp') || q.includes('plugin') || q.includes('cursor') || q.includes('claude')) {
+        answer = `Yes! Stackwire works with Antigravity, Cursor, Claude Desktop, Codex, ChatGPT, and Gemini via /v1/mcp, /v1/mcp/manifest, /.well-known/ai-plugin.json, /v1/openapi.json, and /llms.txt. AI agents can even launch full backends using the apply_blueprint tool.`;
+      } else if (q.includes('lms') || q.includes('quiz') || q.includes('erp') || q.includes('chat')) {
+        answer = `Yes! You can launch ready-made Postgres backends in 1 click from Studio: Coaching LMS & CBT, Weekly 18+ Election Quiz (locked answer keys), Business/School ERP, Realtime Chat, Store/Classifieds, Booking, CRM, Blog/CMS, and Menu & Delivery.`;
+      } else if (q.includes('seo') || q.includes('domain') || q.includes('host')) {
+        answer = `We offer domains, DNS configuration, SEO & digital marketing, custom web design, and cloud hosting. Stackwire runs fast on Vercel + Neon Postgres, and includes a Dockerfile for VPS / Railway when you need heavy persistent WebSockets.`;
+      }
+      return reply.send({ mode: 'knowledge-base', reply: answer });
     }
 
     const replyText = await callLlmProvider({
       provider: settings.ai_provider,
       model: settings.ai_model,
       apiKey: settings.ai_api_key,
-      systemPrompt: `You are a helpful sales & technical assistant for ${settings.brand_name} (${settings.tagline}). Answer concisely using this live catalog:\n${catalogText}\nSupport email: ${settings.support_email}.`,
+      systemPrompt: `You are a calm, honest, human-sounding assistant for ${settings.brand_name} (${settings.tagline}). Answer concisely in plain English. Do NOT mention competitor brand names.\n\n${knowledgeBase}\n\nLive Catalog:\n${catalogText}\nSupport email: ${settings.support_email}.`,
       userPrompt: parsed.data.message,
     });
 

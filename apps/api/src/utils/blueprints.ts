@@ -283,6 +283,140 @@ export const BLUEPRINTS: BlueprintDef[] = [
       },
     ],
   },
+  {
+    slug: 'booking',
+    name: 'Appointments & Booking',
+    description: 'Services, staff/providers, available slots, bookings, and client feedback.',
+    tables: [
+      {
+        name: 'booking_services',
+        columns: [
+          { name: 'name', type: 'text', nullable: false },
+          { name: 'duration_minutes', type: 'integer' },
+          { name: 'price', type: 'numeric' },
+          { name: 'is_active', type: 'boolean' },
+        ],
+        policy: { selectRule: 'public', insertRule: 'service_only', updateRule: 'service_only', deleteRule: 'service_only', ownerColumn: 'user_id' },
+      },
+      {
+        name: 'booking_providers',
+        columns: [
+          { name: 'full_name', type: 'text', nullable: false },
+          { name: 'specialty', type: 'text' },
+          { name: 'photo_url', type: 'text' },
+        ],
+        policy: { selectRule: 'public', insertRule: 'service_only', updateRule: 'service_only', deleteRule: 'service_only', ownerColumn: 'user_id' },
+      },
+      {
+        name: 'appointments',
+        columns: [
+          { name: 'service_id', type: 'uuid' },
+          { name: 'provider_id', type: 'uuid' },
+          { name: 'customer_name', type: 'text', nullable: false },
+          { name: 'customer_phone', type: 'text' },
+          { name: 'scheduled_at', type: 'timestamp' },
+          { name: 'status', type: 'text' },
+        ],
+        policy: { selectRule: 'service_only', insertRule: 'public', updateRule: 'service_only', deleteRule: 'service_only', ownerColumn: 'user_id' },
+      },
+    ],
+  },
+  {
+    slug: 'crm',
+    name: 'Sales CRM & Tickets',
+    description: 'Leads, follow-up notes, pipelines, and customer support tickets.',
+    tables: [
+      {
+        name: 'crm_leads',
+        columns: [
+          { name: 'full_name', type: 'text', nullable: false },
+          { name: 'email', type: 'text' },
+          { name: 'phone', type: 'text' },
+          { name: 'source', type: 'text' },
+          { name: 'stage', type: 'text' },
+          { name: 'notes', type: 'text' },
+        ],
+        policy: { selectRule: 'service_only', insertRule: 'public', updateRule: 'service_only', deleteRule: 'service_only', ownerColumn: 'user_id' },
+      },
+      {
+        name: 'crm_tickets',
+        columns: [
+          { name: 'subject', type: 'text', nullable: false },
+          { name: 'message', type: 'text' },
+          { name: 'customer_email', type: 'text' },
+          { name: 'status', type: 'text' },
+          { name: 'priority', type: 'text' },
+        ],
+        policy: { selectRule: 'service_only', insertRule: 'public', updateRule: 'service_only', deleteRule: 'service_only', ownerColumn: 'user_id' },
+      },
+    ],
+  },
+  {
+    slug: 'blog',
+    name: 'Blog, News & CMS',
+    description: 'Articles, categories, reader comments, and newsletter subscribers.',
+    tables: [
+      {
+        name: 'blog_posts',
+        columns: [
+          { name: 'title', type: 'text', nullable: false },
+          { name: 'slug', type: 'text' },
+          { name: 'excerpt', type: 'text' },
+          { name: 'body', type: 'text' },
+          { name: 'cover_url', type: 'text' },
+          { name: 'is_published', type: 'boolean' },
+        ],
+        policy: { selectRule: 'public', insertRule: 'service_only', updateRule: 'service_only', deleteRule: 'service_only', ownerColumn: 'user_id' },
+      },
+      {
+        name: 'blog_comments',
+        columns: [
+          { name: 'post_id', type: 'uuid' },
+          { name: 'author_name', type: 'text', nullable: false },
+          { name: 'body', type: 'text', nullable: false },
+        ],
+        policy: { selectRule: 'public', insertRule: 'public', updateRule: 'service_only', deleteRule: 'service_only', ownerColumn: 'user_id' },
+      },
+      {
+        name: 'newsletter_subscribers',
+        columns: [
+          { name: 'email', type: 'text', nullable: false },
+          { name: 'source', type: 'text' },
+        ],
+        policy: { selectRule: 'service_only', insertRule: 'public', updateRule: 'service_only', deleteRule: 'service_only', ownerColumn: 'user_id' },
+      },
+    ],
+  },
+  {
+    slug: 'restaurant',
+    name: 'Menu & Delivery Orders',
+    description: 'Menu items, customer food orders, delivery addresses, and order status.',
+    tables: [
+      {
+        name: 'menu_items',
+        columns: [
+          { name: 'name', type: 'text', nullable: false },
+          { name: 'category', type: 'text' },
+          { name: 'price', type: 'numeric' },
+          { name: 'image_url', type: 'text' },
+          { name: 'is_available', type: 'boolean' },
+        ],
+        policy: { selectRule: 'public', insertRule: 'service_only', updateRule: 'service_only', deleteRule: 'service_only', ownerColumn: 'user_id' },
+      },
+      {
+        name: 'food_orders',
+        columns: [
+          { name: 'customer_name', type: 'text', nullable: false },
+          { name: 'phone', type: 'text' },
+          { name: 'address', type: 'text' },
+          { name: 'items', type: 'jsonb' },
+          { name: 'total_amount', type: 'numeric' },
+          { name: 'status', type: 'text' },
+        ],
+        policy: { selectRule: 'service_only', insertRule: 'public', updateRule: 'service_only', deleteRule: 'service_only', ownerColumn: 'user_id' },
+      },
+    ],
+  },
 ];
 
 export async function applyBlueprintToProject(db: DbClient, projectId: string, slug: string) {

@@ -482,67 +482,93 @@ export default function StorefrontPage() {
         </div>
       </header>
 
-      {/* Editorial Hero Section with Real Photography */}
+      {/* Editorial Hero Section with Realistic Daylight Photograph */}
       <section className={`border-b ${t.border}`}>
-        <div className="mx-auto grid max-w-7xl items-center gap-12 px-6 py-16 lg:grid-cols-12 lg:py-24">
-          <div className="lg:col-span-6">
-            <div
-              className={`mb-5 inline-flex items-center gap-2 rounded-full border px-3.5 py-1 text-xs font-medium ${t.subtleSurface}`}
-            >
-              <Sparkles className={`h-3.5 w-3.5 ${t.accentText}`} />
-              <span>{settings.tagline}</span>
-            </div>
-            <h1 className="font-serif text-4xl leading-[1.12] tracking-tight sm:text-6xl">
-              {settings.heroTitle}
+        <div className="mx-auto grid max-w-6xl items-center gap-12 px-6 py-16 lg:grid-cols-12 lg:py-24">
+          <div className="lg:col-span-6 space-y-6">
+            <h1 className="font-serif text-4xl leading-[1.12] tracking-tight sm:text-5xl">
+              Focus on design. We handle the boring backend work.
             </h1>
-            <p className={`mt-5 max-w-xl text-base leading-relaxed ${t.muted}`}>
-              {settings.heroSubtitle}
+            <p className={`max-w-lg text-base leading-relaxed ${t.muted}`}>
+              Everyone can build today. Instead of spending hours on databases, security,
+              SEO setup, backups, logins, and payments, let {settings.brandName} take care of
+              the plumbing at a small, honest price &mdash; so you stay focused on creative work
+              that actually matters.
             </p>
 
-            <div className="mt-8 flex flex-wrap gap-3.5">
+            <div className="flex flex-wrap gap-3">
               <Link
                 href="/dashboard"
                 className={`rounded-xl px-6 py-3 text-sm font-semibold transition ${t.accentBg}`}
               >
-                Start Free — VibeCoder Cloud
+                Start Free
               </Link>
               <a
-                href="#products"
+                href="#whats-included"
                 className={`rounded-xl border px-6 py-3 text-sm font-semibold transition ${t.pillIdle}`}
               >
-                Explore Services
+                See What We Handle
               </a>
-            </div>
-
-            <div className={`mt-10 grid grid-cols-3 gap-4 border-t pt-6 text-xs ${t.border}`}>
-              <div>
-                <div className="font-semibold">1-Prompt AI Setup</div>
-                <div className={`mt-0.5 ${t.muted}`}>Built-in MCP &amp; OpenAPI</div>
-              </div>
-              <div>
-                <div className="font-semibold">3 Free Projects</div>
-                <div className={`mt-0.5 ${t.muted}`}>14-day inactivity window</div>
-              </div>
-              <div>
-                <div className="font-semibold">AU PayID &amp; IN UPI</div>
-                <div className={`mt-0.5 ${t.muted}`}>Instant branded receipts</div>
-              </div>
             </div>
           </div>
 
           <div className="lg:col-span-6">
-            <div className={`overflow-hidden rounded-2xl border p-2 shadow-sm ${t.surface}`}>
+            <div className={`overflow-hidden rounded-2xl border p-1.5 shadow-sm ${t.surface}`}>
               <img
-                src="/images/hero-vibecoder.jpg"
-                alt="Developer building with Stackwire AI-native backend in a calm workspace"
-                className="h-auto w-full rounded-xl object-cover"
+                src="/images/hero-studio-real.jpg"
+                alt="Independent designer working calmly at a sunlit wooden desk"
+                className="aspect-[16/10] w-full rounded-xl object-cover"
               />
-              <div className={`flex items-center justify-between px-3 py-2.5 text-xs ${t.muted}`}>
-                <span>VibeCoder &amp; AI-Native Backend Ready</span>
-                <span className="font-mono">/llms.txt &middot; /v1/mcp</span>
-              </div>
             </div>
           </div>
+        </div>
+      </section>
+
+      {/* Expandable, Clean Overview Menu (No Clutter, Click to Expand) */}
+      <section id="whats-included" className={`border-b py-14 ${t.border}`}>
+        <div className="mx-auto max-w-4xl px-6 space-y-3">
+          <div className="mb-6 text-center">
+            <h2 className="font-serif text-3xl tracking-tight">Everything under the hood</h2>
+            <p className={`mt-1.5 text-sm ${t.muted}`}>
+              Click any section below to expand details. Nothing bloated, just what you need.
+            </p>
+          </div>
+
+          {[
+            {
+              title: 'Security, Auth & Backups',
+              body: 'Salted scrypt password hashing, brute-force auth rate limiting, strict HSTS & security headers, Private-by-default database tables, editable RLS access policies, and automated daily backup snapshots with 1-click Restore.',
+            },
+            {
+              title: 'SEO, Domains & DNS Configuration',
+              body: 'Domain availability lookup, managed DNS records (A, CNAME, MX, SPF/DKIM/DMARC), technical SEO setup, fast edge hosting, and clean metadata ready to rank on search engines.',
+            },
+            {
+              title: '9 Ready-Made Backend Blueprints (1 Click)',
+              body: 'Launch complete PostgreSQL schemas and safe policies in seconds: Coaching LMS & CBT Exams, Business/School ERP, E-Commerce & Classifieds, Realtime Chat, 18+ Weekly Quiz (locked answer keys), Appointments & Booking, Sales CRM & Tickets, Blog/News CMS, and Restaurant Delivery Orders.',
+            },
+            {
+              title: 'AI & Plugin Friendly',
+              body: 'Connect Antigravity, Cursor, Claude Desktop, Codex, ChatGPT, or Gemini using our built-in MCP server (/v1/mcp), AI plugin manifest (/.well-known/ai-plugin.json), OpenAPI spec, and /llms.txt docs.',
+            },
+            {
+              title: 'Simple Payments (AUD, INR & Global)',
+              body: 'Accept Australian PayID bank transfers, Indian UPI & QR payments with UTR confirmation, or Stripe subscriptions &mdash; with clean branded receipts automatically generated.',
+            },
+          ].map((item) => (
+            <details
+              key={item.title}
+              className={`group rounded-xl border px-5 py-4 transition ${t.surface}`}
+            >
+              <summary className="flex cursor-pointer list-none items-center justify-between text-sm font-semibold">
+                <span>{item.title}</span>
+                <span className={`text-lg font-light transition group-open:rotate-45 ${t.muted}`}>
+                  +
+                </span>
+              </summary>
+              <p className={`mt-3 text-sm leading-relaxed ${t.muted}`}>{item.body}</p>
+            </details>
+          ))}
         </div>
       </section>
 
@@ -695,24 +721,24 @@ export default function StorefrontPage() {
       </section>
 
       {/* Cloud SaaS Pricing (No Competitor Names) */}
-      <section className={`border-t py-16 ${t.border}`}>
-        <div className="mx-auto max-w-7xl px-6">
-          <div className="text-center">
-            <span
-              className={`inline-block rounded-full border px-3.5 py-1 text-xs font-medium ${t.subtleSurface}`}
-            >
-              {settings.brandName} Cloud Platform
-            </span>
-            <h2 className="mt-3 font-serif text-3xl tracking-tight sm:text-4xl">
-              Competitive Market Pricing &mdash; Built for VibeCoders
-            </h2>
-            <p className={`mx-auto mt-2 max-w-2xl text-sm ${t.muted}`}>
-              Full PostgreSQL, Auth, Storage, Realtime, Edge Functions, and built-in AI MCP so any
-              AI coder can configure and deploy your backend in seconds.
-            </p>
-          </div>
+      <section id="pricing" className={`border-t py-16 ${t.border}`}>
+        <div className="mx-auto max-w-5xl px-6">
+          <details className={`rounded-2xl border p-6 sm:p-8 ${t.surface}`}>
+            <summary className="flex cursor-pointer list-none items-center justify-between gap-4">
+              <div>
+                <h2 className="font-serif text-2xl tracking-tight sm:text-3xl">
+                  Plans &amp; Pricing
+                </h2>
+                <p className={`mt-1 text-sm ${t.muted}`}>
+                  Free Starter ($0), Pro ($19/mo), and Custom ($49+/mo). Click to expand.
+                </p>
+              </div>
+              <span className={`shrink-0 rounded-lg border px-3 py-1.5 text-xs font-semibold ${t.pillIdle}`}>
+                View Plans
+              </span>
+            </summary>
 
-          <div className="mt-10 grid gap-6 lg:grid-cols-3">
+            <div className="mt-8 grid gap-6 lg:grid-cols-3">
             {[
               {
                 name: 'Free Starter',
@@ -783,6 +809,7 @@ export default function StorefrontPage() {
               </div>
             ))}
           </div>
+          </details>
         </div>
       </section>
 

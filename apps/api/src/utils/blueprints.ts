@@ -223,6 +223,66 @@ export const BLUEPRINTS: BlueprintDef[] = [
       },
     ],
   },
+  {
+    slug: 'quiz',
+    name: 'Weekly Quiz & Leaderboard',
+    description: '18+ constituency quiz rounds, MCQ questions with images, participants, and submissions (answer keys locked).',
+    tables: [
+      {
+        name: 'quiz_rounds',
+        columns: [
+          { name: 'title', type: 'text', nullable: false },
+          { name: 'week_number', type: 'integer' },
+          { name: 'banner_url', type: 'text' },
+          { name: 'starts_at', type: 'timestamp' },
+          { name: 'ends_at', type: 'timestamp' },
+          { name: 'is_active', type: 'boolean' },
+        ],
+        policy: { selectRule: 'public', insertRule: 'service_only', updateRule: 'service_only', deleteRule: 'service_only', ownerColumn: 'user_id' },
+      },
+      {
+        name: 'quiz_questions',
+        columns: [
+          { name: 'round_id', type: 'uuid' },
+          { name: 'question_text', type: 'text', nullable: false },
+          { name: 'image_url', type: 'text' },
+          { name: 'options', type: 'jsonb' },
+          { name: 'sort_order', type: 'integer' },
+        ],
+        policy: { selectRule: 'public', insertRule: 'service_only', updateRule: 'service_only', deleteRule: 'service_only', ownerColumn: 'user_id' },
+      },
+      {
+        name: 'quiz_answer_keys',
+        columns: [
+          { name: 'question_id', type: 'uuid' },
+          { name: 'correct_option', type: 'text', nullable: false },
+        ],
+        policy: { selectRule: 'service_only', insertRule: 'service_only', updateRule: 'service_only', deleteRule: 'service_only', ownerColumn: 'user_id' },
+      },
+      {
+        name: 'quiz_participants',
+        columns: [
+          { name: 'full_name', type: 'text', nullable: false },
+          { name: 'phone', type: 'text' },
+          { name: 'email', type: 'text' },
+          { name: 'constituency', type: 'text' },
+          { name: 'is_18_plus', type: 'boolean' },
+        ],
+        policy: { selectRule: 'service_only', insertRule: 'public', updateRule: 'service_only', deleteRule: 'service_only', ownerColumn: 'user_id' },
+      },
+      {
+        name: 'quiz_submissions',
+        columns: [
+          { name: 'round_id', type: 'uuid' },
+          { name: 'participant_id', type: 'uuid' },
+          { name: 'answers', type: 'jsonb' },
+          { name: 'score', type: 'integer' },
+          { name: 'time_taken_sec', type: 'integer' },
+        ],
+        policy: { selectRule: 'service_only', insertRule: 'service_only', updateRule: 'service_only', deleteRule: 'service_only', ownerColumn: 'user_id' },
+      },
+    ],
+  },
 ];
 
 export async function applyBlueprintToProject(db: DbClient, projectId: string, slug: string) {

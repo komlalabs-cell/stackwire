@@ -1216,6 +1216,7 @@ export default function DeveloperDashboardPage() {
                         { slug: 'erp', name: 'Business / School ERP', desc: 'Students, staff, invoices, attendance & inventory' },
                         { slug: 'store', name: 'Store & Classifieds', desc: 'Catalog items, orders & reviews' },
                         { slug: 'chat', name: 'Realtime Chat', desc: 'Chat rooms & persistent messages' },
+                        { slug: 'quiz', name: 'Weekly Quiz (18+)', desc: 'Rounds, MCQ images, locked answers & leaderboard' },
                       ].map((bp) => (
                         <div key={bp.slug} className={`flex flex-col justify-between rounded-xl border p-4 ${t.subcard}`}>
                           <div>

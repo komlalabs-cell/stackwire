@@ -142,7 +142,7 @@ const MCP_TOOLS = [
       type: 'object',
       properties: {
         projectId: { type: 'string' },
-        slug: { type: 'string', enum: ['lms', 'erp', 'store', 'chat'] },
+        slug: { type: 'string', enum: ['lms', 'erp', 'store', 'chat', 'quiz'] },
       },
       required: ['projectId', 'slug'],
     },
@@ -456,7 +456,7 @@ Spec URL: ${baseUrl}/v1/openapi.json
             }
             const applied = await applyBlueprintToProject(db, targetProjectId, slug);
             if (!applied) {
-              throw new Error(`Unknown blueprint "${slug}". Valid values: lms, erp, store, chat`);
+              throw new Error(`Unknown blueprint "${slug}". Valid values: lms, erp, store, chat, quiz`);
             }
             data = applied;
             break;

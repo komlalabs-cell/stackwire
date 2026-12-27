@@ -65,10 +65,33 @@ export async function buildApp(options: BuildAppOptions) {
   const authRateLimitMax = Number(process.env.AUTH_RATE_LIMIT_MAX ?? 20);
   const ipBuckets = new Map<string, { count: number; resetAt: number }>();
   const authBuckets = new Map<string, { count: number; resetAt: number }>();
+
+  function pruneExpired(map: Map<string, { count: number; resetAt: number }>, now: number) {
+    if (map.size < 1000) return;
+    for (const [key, entry] of map) {
+      if (now > entry.resetAt) map.delete(key);
+    }
+  }
+
+  // Global production-safe error handler (no leaked stack traces)
+  app.setErrorHandler((err: any, request, reply) => {
+    request.log.error(err);
+    const status = typeof err?.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 600
+      ? err.statusCode
+      : 500;
+    const message =
+      status >= 500 && process.env.NODE_ENV === 'production'
+        ? 'Internal server error'
+        : err?.message ?? 'Request failed';
+    return reply.code(status).send({ error: message });
+  });
+
   app.addHook('onRequest', async (request, reply) => {
     if (inMemoryDb || rateLimitMax <= 0) return;
     const ip = request.ip ?? 'unknown';
     const now = Date.now();
+    pruneExpired(ipBuckets, now);
+    pruneExpired(authBuckets, now);
     const urlPath = request.url.split('?')[0] ?? '';
 
     const isAuthEndpoint =

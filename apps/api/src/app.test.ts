@@ -1039,4 +1039,34 @@ describe('My Super Base Phase 1 & 2 API', () => {
     });
     expect(delSnap.statusCode).toBe(200);
   });
+
+  it('tracks UTM social visits & signups and returns breakdown to admin', async () => {
+    const v1 = await app.inject({
+      method: 'POST',
+      url: '/v1/analytics/track',
+      payload: { eventType: 'visit', utmSource: 'instagram', utmMedium: 'social', path: '/' },
+    });
+    expect(v1.statusCode).toBe(201);
+
+    const s1 = await app.inject({
+      method: 'POST',
+      url: '/v1/analytics/track',
+      payload: { eventType: 'signup', utmSource: 'instagram', utmMedium: 'social', path: '/dashboard' },
+    });
+    expect(s1.statusCode).toBe(201);
+
+    const unauth = await app.inject({ method: 'GET', url: '/v1/admin/analytics' });
+    expect(unauth.statusCode).toBe(401);
+
+    const summary = await app.inject({
+      method: 'GET',
+      url: '/v1/admin/analytics',
+      headers: { 'x-admin-secret': adminSecret },
+    });
+    expect(summary.statusCode).toBe(200);
+    const ig = summary.json().sources.find((s: any) => s.source === 'instagram');
+    expect(ig.visits).toBe(1);
+    expect(ig.signups).toBe(1);
+    expect(ig.conversionPct).toBe(100);
+  });
 });

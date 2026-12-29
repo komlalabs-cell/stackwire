@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import type { DbClient } from '../db/client.js';
 
-export const APP_VERSION = '0.3.2';
+export const APP_VERSION = '0.4.0';
 
 export function registerHealthRoutes(app: FastifyInstance, db: DbClient) {
   app.get('/', async (request, reply) => {

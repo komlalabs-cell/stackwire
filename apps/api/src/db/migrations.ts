@@ -235,6 +235,88 @@ ALTER TABLE _msb_developers ADD COLUMN IF NOT EXISTS verification_token TEXT NOT
 ALTER TABLE _msb_developers ADD COLUMN IF NOT EXISTS reset_token TEXT NOT NULL DEFAULT '';
 ALTER TABLE _msb_developers ADD COLUMN IF NOT EXISTS reset_token_expires TIMESTAMPTZ;
 
+ALTER TABLE _msb_users ADD COLUMN IF NOT EXISTS phone TEXT NOT NULL DEFAULT '';
+ALTER TABLE _msb_users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE _msb_users ADD COLUMN IF NOT EXISTS phone_verified BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE _msb_users ADD COLUMN IF NOT EXISTS is_disabled BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE _msb_users ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMPTZ;
+ALTER TABLE _msb_users ADD COLUMN IF NOT EXISTS provider TEXT NOT NULL DEFAULT 'email';
+ALTER TABLE _msb_users ADD COLUMN IF NOT EXISTS mfa_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE _msb_users ADD COLUMN IF NOT EXISTS totp_secret TEXT NOT NULL DEFAULT '';
+ALTER TABLE _msb_users ADD COLUMN IF NOT EXISTS recovery_codes_hash JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE _msb_users ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+CREATE TABLE IF NOT EXISTS _msb_auth_settings (
+  project_id UUID PRIMARY KEY REFERENCES _msb_projects(id) ON DELETE CASCADE,
+  otp_length INTEGER NOT NULL DEFAULT 6,
+  otp_expiry_seconds INTEGER NOT NULL DEFAULT 300,
+  otp_resend_cooldown_seconds INTEGER NOT NULL DEFAULT 60,
+  otp_max_attempts INTEGER NOT NULL DEFAULT 5,
+  otp_daily_limit INTEGER NOT NULL DEFAULT 500,
+  email_provider TEXT NOT NULL DEFAULT 'resend',
+  sms_provider TEXT NOT NULL DEFAULT 'twilio',
+  dlt_sender_id TEXT NOT NULL DEFAULT '',
+  dlt_template_id TEXT NOT NULL DEFAULT '',
+  email_template_subject TEXT NOT NULL DEFAULT 'Your verification code',
+  email_template_body TEXT NOT NULL DEFAULT 'Your verification code is {{code}}. It expires in {{minutes}} minutes.',
+  sms_template_body TEXT NOT NULL DEFAULT 'Your verification code is {{code}}. Valid for {{minutes}} minutes.',
+  site_url TEXT NOT NULL DEFAULT '',
+  redirect_urls JSONB NOT NULL DEFAULT '[]'::jsonb,
+  providers_enabled JSONB NOT NULL DEFAULT '{"email":true,"email_otp":true,"sms_otp":false,"google":false,"github":false,"apple":false,"microsoft":false,"anonymous":false}'::jsonb,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS _msb_otp_challenges (
+  id UUID PRIMARY KEY,
+  project_id UUID NOT NULL REFERENCES _msb_projects(id) ON DELETE CASCADE,
+  recipient TEXT NOT NULL,
+  channel TEXT NOT NULL,
+  purpose TEXT NOT NULL,
+  code_hash TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 5,
+  delivery_status TEXT NOT NULL DEFAULT 'pending',
+  request_ip TEXT NOT NULL DEFAULT '',
+  consumed_at TIMESTAMPTZ,
+  superseded_at TIMESTAMPTZ,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_msb_otp_lookup
+  ON _msb_otp_challenges (project_id, recipient, purpose, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS _msb_auth_sessions (
+  id UUID PRIMARY KEY,
+  project_id UUID NOT NULL REFERENCES _msb_projects(id) ON DELETE CASCADE,
+  user_id UUID NOT NULL REFERENCES _msb_users(id) ON DELETE CASCADE,
+  refresh_hash TEXT NOT NULL DEFAULT '',
+  user_agent TEXT NOT NULL DEFAULT '',
+  ip_address TEXT NOT NULL DEFAULT '',
+  expires_at TIMESTAMPTZ NOT NULL,
+  revoked_at TIMESTAMPTZ,
+  last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_msb_sessions_user
+  ON _msb_auth_sessions (project_id, user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS _msb_auth_logs (
+  id UUID PRIMARY KEY,
+  project_id UUID NOT NULL REFERENCES _msb_projects(id) ON DELETE CASCADE,
+  user_id UUID,
+  event_type TEXT NOT NULL,
+  recipient TEXT NOT NULL DEFAULT '',
+  ip_address TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'ok',
+  detail TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_msb_auth_logs_project
+  ON _msb_auth_logs (project_id, created_at DESC);
+
 ALTER TABLE _msb_site_settings ADD COLUMN IF NOT EXISTS google_client_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE _msb_site_settings ADD COLUMN IF NOT EXISTS google_client_secret TEXT NOT NULL DEFAULT '';
 ALTER TABLE _msb_site_settings ADD COLUMN IF NOT EXISTS footer_text TEXT NOT NULL DEFAULT 'All rights reserved.';

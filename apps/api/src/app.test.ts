@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from './app.js';
 import { loadConfig } from './config.js';
+import { clearDevInbox, getDevInbox } from './utils/messaging.js';
+import { generateTotpCode } from './utils/totp.js';
 
 describe('My Super Base Phase 1 & 2 API', () => {
   const adminSecret = 'test-admin-secret';
@@ -1068,5 +1070,217 @@ describe('My Super Base Phase 1 & 2 API', () => {
     expect(ig.visits).toBe(1);
     expect(ig.signups).toBe(1);
     expect(ig.conversionPct).toBe(100);
+  });
+
+  it('supports v0.4.0 OTP lifecycle, cooldown, single-use, lockout, sessions, disable, TOTP MFA, settings & redacted logs', async () => {
+    clearDevInbox();
+
+    // 1. Save & retrieve per-project auth settings
+    const putSettings = await app.inject({
+      method: 'PUT',
+      url: '/v1/auth/settings',
+      headers: { 'x-api-key': projectA.serviceKey },
+      payload: {
+        otpLength: 6,
+        otpExpirySeconds: 300,
+        otpResendCooldownSeconds: 60,
+        otpMaxAttempts: 3,
+        otpDailyLimit: 50,
+        emailProvider: 'resend',
+        smsProvider: 'twilio',
+        dltSenderId: 'STKWRE',
+        dltTemplateId: '1207160000000000001',
+        redirectUrls: ['https://example.com/callback'],
+        providersEnabled: { email: true, email_otp: true, sms_otp: true, google: false },
+      },
+    });
+    expect(putSettings.statusCode).toBe(200);
+    expect(putSettings.json().settings.dltSenderId).toBe('STKWRE');
+    expect(putSettings.json().settings.otpMaxAttempts).toBe(3);
+
+    const getSettings = await app.inject({
+      method: 'GET',
+      url: '/v1/auth/settings',
+      headers: { 'x-api-key': projectA.serviceKey },
+    });
+    expect(getSettings.statusCode).toBe(200);
+    expect(getSettings.json().settings.redirectUrls).toEqual(['https://example.com/callback']);
+
+    // 2. Request Email OTP (captured in dev inbox in non-prod)
+    const otpReq = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/otp/request',
+      headers: { 'x-api-key': projectA.anonKey },
+      payload: { email: 'otp-user@example.com', purpose: 'login' },
+    });
+    expect(otpReq.statusCode).toBe(200);
+    expect(otpReq.json().deliveryStatus).toBe('dev_inbox');
+    // OTP code must never be returned in API response
+    expect(JSON.stringify(otpReq.json())).not.toMatch(/\b\d{6}\b/);
+
+    const emailMsg = getDevInbox().find((m) => m.channel === 'email' && m.to === 'otp-user@example.com');
+    expect(emailMsg).toBeTruthy();
+    const code = emailMsg!.text.match(/\b(\d{6})\b/)?.[1];
+    expect(code).toMatch(/^\d{6}$/);
+
+    // 3. Resend cooldown enforced (429)
+    const cooldownReq = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/otp/resend',
+      headers: { 'x-api-key': projectA.anonKey },
+      payload: { email: 'otp-user@example.com', purpose: 'login' },
+    });
+    expect(cooldownReq.statusCode).toBe(429);
+
+    // 4. Reject invalid OTP
+    const badVerify = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/otp/verify',
+      headers: { 'x-api-key': projectA.anonKey },
+      payload: { email: 'otp-user@example.com', code: code === '000000' ? '111111' : '000000', purpose: 'login' },
+    });
+    expect(badVerify.statusCode).toBe(401);
+
+    // 5. Verify valid OTP -> creates verified user & tracked session
+    const goodVerify = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/otp/verify',
+      headers: { 'x-api-key': projectA.anonKey },
+      payload: { email: 'otp-user@example.com', code, purpose: 'login' },
+    });
+    expect(goodVerify.statusCode).toBe(200);
+    expect(goodVerify.json().verified).toBe(true);
+    expect(goodVerify.json().user.emailVerified).toBe(true);
+    const { accessToken, refreshToken, user: otpUser } = goodVerify.json();
+
+    // 6. Reused OTP must be rejected
+    const reuseVerify = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/otp/verify',
+      headers: { 'x-api-key': projectA.anonKey },
+      payload: { email: 'otp-user@example.com', code, purpose: 'login' },
+    });
+    expect(reuseVerify.statusCode).toBe(400);
+
+    // 7. SMS OTP request via dev inbox
+    const smsReq = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/otp/request',
+      headers: { 'x-api-key': projectA.anonKey },
+      payload: { phone: '+919876543210', purpose: 'login' },
+    });
+    expect(smsReq.statusCode).toBe(200);
+    const smsMsg = getDevInbox().find((m) => m.channel === 'sms' && m.to === '+919876543210');
+    const smsCode = smsMsg?.text.match(/\b(\d{6})\b/)?.[1];
+    expect(smsCode).toMatch(/^\d{6}$/);
+
+    // 8. Lockout after maxAttempts (3) wrong attempts on SMS challenge
+    for (let i = 0; i < 3; i++) {
+      const r = await app.inject({
+        method: 'POST',
+        url: '/v1/auth/otp/verify',
+        headers: { 'x-api-key': projectA.anonKey },
+        payload: { phone: '+919876543210', code: smsCode === '999999' ? '888888' : '999999', purpose: 'login' },
+      });
+      expect(r.statusCode).toBe(401);
+    }
+    const locked = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/otp/verify',
+      headers: { 'x-api-key': projectA.anonKey },
+      payload: { phone: '+919876543210', code: smsCode, purpose: 'login' },
+    });
+    expect(locked.statusCode).toBe(429);
+
+    // 9. TOTP MFA enroll + invalid reject + valid verify
+    const enroll = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/mfa/totp/enroll',
+      headers: { 'x-api-key': projectA.anonKey, authorization: `Bearer ${accessToken}` },
+    });
+    expect(enroll.statusCode).toBe(200);
+    const totpSecret = enroll.json().secret;
+    expect(enroll.json().recoveryCodes).toHaveLength(8);
+    expect(enroll.json().otpauthUri).toContain('otpauth://totp/');
+
+    const badTotp = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/mfa/totp/verify',
+      headers: { 'x-api-key': projectA.anonKey, authorization: `Bearer ${accessToken}` },
+      payload: { code: '000001' },
+    });
+    expect(badTotp.statusCode).toBe(401);
+
+    const validTotp = generateTotpCode(totpSecret);
+    const okTotp = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/mfa/totp/verify',
+      headers: { 'x-api-key': projectA.anonKey, authorization: `Bearer ${accessToken}` },
+      payload: { code: validTotp },
+    });
+    expect(okTotp.statusCode).toBe(200);
+    expect(okTotp.json().mfaEnabled).toBe(true);
+
+    // 10. Refresh token rotation: old refresh token cannot be reused
+    const refresh1 = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/refresh',
+      headers: { 'x-api-key': projectA.anonKey },
+      payload: { refreshToken },
+    });
+    expect(refresh1.statusCode).toBe(200);
+    const refreshReplay = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/refresh',
+      headers: { 'x-api-key': projectA.anonKey },
+      payload: { refreshToken },
+    });
+    expect(refreshReplay.statusCode).toBe(401);
+
+    // 11. List sessions & disable user blocks access + refresh
+    const sessionsRes = await app.inject({
+      method: 'GET',
+      url: '/v1/auth/sessions',
+      headers: { 'x-api-key': projectA.serviceKey },
+    });
+    expect(sessionsRes.statusCode).toBe(200);
+    expect(sessionsRes.json().sessions.length).toBeGreaterThan(0);
+
+    const disableRes = await app.inject({
+      method: 'PATCH',
+      url: `/v1/auth/users/${otpUser.id}/status`,
+      headers: { 'x-api-key': projectA.serviceKey },
+      payload: { isDisabled: true },
+    });
+    expect(disableRes.statusCode).toBe(200);
+    expect(disableRes.json().user.is_disabled).toBe(true);
+
+    const meBlocked = await app.inject({
+      method: 'GET',
+      url: '/v1/auth/me',
+      headers: { 'x-api-key': projectA.anonKey, authorization: `Bearer ${refresh1.json().accessToken}` },
+    });
+    expect(meBlocked.statusCode).toBe(403);
+
+    // 12. Auth logs must record events and never leak plaintext OTP codes
+    const logsRes = await app.inject({
+      method: 'GET',
+      url: '/v1/auth/logs',
+      headers: { 'x-api-key': projectA.serviceKey },
+    });
+    expect(logsRes.statusCode).toBe(200);
+    expect(logsRes.json().logs.length).toBeGreaterThanOrEqual(4);
+    expect(JSON.stringify(logsRes.json().logs)).not.toContain(code!);
+    expect(JSON.stringify(logsRes.json().logs)).not.toContain(smsCode!);
+
+    // 13. Invite user
+    const inviteRes = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/invite',
+      headers: { 'x-api-key': projectA.serviceKey },
+      payload: { email: 'invited-v040@example.com', role: 'staff' },
+    });
+    expect(inviteRes.statusCode).toBe(201);
+    expect(inviteRes.json().user.role).toBe('staff');
   });
 });

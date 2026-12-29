@@ -137,6 +137,24 @@ export function createAuthMiddleware(db: DbClient, config: AppConfig) {
       if (decoded.type !== 'access' || decoded.projectId !== request.project!.id) {
         return reply.code(401).send({ error: 'Invalid token for this project' });
       }
+      const userCheck = await db.query<{ is_disabled: boolean; revoked_at: string | null }>(
+        `SELECT COALESCE(u.is_disabled, FALSE) AS is_disabled, s.revoked_at
+         FROM _msb_users u
+         LEFT JOIN _msb_auth_sessions s ON s.id = $2 AND s.user_id = u.id
+         WHERE u.id = $1 AND u.project_id = $3
+         LIMIT 1`,
+        [decoded.sub, decoded.sid ?? '', request.project!.id]
+      );
+      const state = userCheck.rows[0];
+      if (!state) {
+        return reply.code(401).send({ error: 'User no longer exists' });
+      }
+      if (state.is_disabled) {
+        return reply.code(403).send({ error: 'Account has been disabled' });
+      }
+      if (decoded.sid && state.revoked_at) {
+        return reply.code(401).send({ error: 'Session has been revoked' });
+      }
       if (request.project!.single_device_auth && !request.authUser) {
         return reply.code(401).send({ error: 'Session invalidated by another device login' });
       }

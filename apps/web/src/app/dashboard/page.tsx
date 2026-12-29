@@ -44,6 +44,7 @@ import {
   X,
 } from 'lucide-react';
 import { API_BASE, STACKWIRE_RELEASE, apiFetch } from '@/lib/api';
+import AuthConsole, { type AuthConsoleUser } from '@/components/AuthConsole';
 
 type DashTab =
   | 'overview'
@@ -246,9 +247,7 @@ export default function DeveloperDashboardPage() {
   const [savedQueries, setSavedQueries] = useState<SavedQuery[]>([]);
 
   // Auth
-  const [users, setUsers] = useState<Array<{ id: string; email: string; role: string; created_at?: string }>>([]);
-  const [newUserEmail, setNewUserEmail] = useState('');
-  const [newUserPassword, setNewUserPassword] = useState('');
+  const [users, setUsers] = useState<AuthConsoleUser[]>([]);
 
   // Storage
   const [buckets, setBuckets] = useState<Array<{ id: string; name: string; isPublic?: boolean }>>([]);
@@ -423,7 +422,7 @@ export default function DeveloperDashboardPage() {
       const [uRes, tRes, usrRes, bRes, fRes, lRes] = await Promise.all([
         devFetch<{ usage: typeof usage }>(`/v1/dev/projects/${p.id}/usage`),
         apiFetch<{ tables: TableMeta[] }>('/v1/tables', { apiKey: p.serviceKey }),
-        apiFetch<{ users: Array<{ id: string; email: string; role: string; created_at?: string }> }>(
+        apiFetch<{ users: AuthConsoleUser[] }>(
           '/v1/auth/users',
           { apiKey: p.serviceKey }
         ),
@@ -2149,116 +2148,14 @@ export default function DeveloperDashboardPage() {
 
               {/* AUTHENTICATION */}
               {tab === 'auth' && activeProj && (
-                <div className="p-6 space-y-4">
-                  <form
-                    onSubmit={async (e) => {
-                      e.preventDefault();
-                      await apiFetch('/v1/auth/signup', {
-                        method: 'POST',
-                        apiKey: activeProj.anonKey,
-                        body: JSON.stringify({ email: newUserEmail, password: newUserPassword }),
-                      });
-                      setNewUserEmail('');
-                      setNewUserPassword('');
-                      await loadProjectWorkspace(activeProj);
-                      flashStatus('Added project user');
-                    }}
-                    className={`flex flex-wrap items-center gap-2 rounded-xl border p-4 ${t.card}`}
-                  >
-                    <input
-                      type="email"
-                      required
-                      placeholder="User email (e.g. student@example.com)"
-                      value={newUserEmail}
-                      onChange={(e) => setNewUserEmail(e.target.value)}
-                      className={`flex-1 min-w-[200px] rounded-lg border px-3 py-1.5 text-xs ${t.input}`}
-                    />
-                    <input
-                      type="password"
-                      required
-                      minLength={6}
-                      placeholder="Password (min 6 chars)"
-                      value={newUserPassword}
-                      onChange={(e) => setNewUserPassword(e.target.value)}
-                      className={`w-48 rounded-lg border px-3 py-1.5 text-xs ${t.input}`}
-                    />
-                    <button className="flex items-center gap-1 rounded-lg bg-emerald-500 px-4 py-1.5 text-xs font-bold text-zinc-950">
-                      <Plus className="h-3.5 w-3.5" />
-                      Add User
-                    </button>
-                  </form>
-
-                  <div className={`rounded-xl border p-5 ${t.card}`}>
-                    <h3 className={`mb-3 text-sm font-bold ${t.heading}`}>
-                      Project Users ({users.length})
-                    </h3>
-                    <div className={`overflow-x-auto rounded-lg border ${t.border}`}>
-                      <table className="w-full text-left text-xs">
-                        <thead className={`border-b ${t.subcard} ${t.border}`}>
-                          <tr>
-                            <th className={`px-3 py-2 ${t.muted}`}>ID</th>
-                            <th className={`px-3 py-2 ${t.muted}`}>Email</th>
-                            <th className={`px-3 py-2 ${t.muted}`}>Role</th>
-                            <th className={`px-3 py-2 text-right ${t.muted}`}>Actions</th>
-                          </tr>
-                        </thead>
-                        <tbody className={`divide-y ${t.border}`}>
-                          {users.map((u) => (
-                            <tr key={u.id} className={t.rowHover}>
-                              <td className={`px-3 py-2 font-mono ${t.muted}`}>{u.id.slice(0, 8)}...</td>
-                              <td className="px-3 py-2">{u.email}</td>
-                              <td className="px-3 py-2">
-                                <select
-                                  value={u.role}
-                                  onChange={async (e) => {
-                                    await apiFetch(`/v1/auth/users/${u.id}`, {
-                                      method: 'PATCH',
-                                      apiKey: activeProj.serviceKey,
-                                      body: JSON.stringify({ role: e.target.value }),
-                                    });
-                                    await loadProjectWorkspace(activeProj);
-                                    flashStatus(`Updated role for ${u.email}`);
-                                  }}
-                                  className={`rounded border px-2 py-0.5 text-[11px] ${t.input}`}
-                                >
-                                  <option value="authenticated">authenticated</option>
-                                  <option value="admin">admin</option>
-                                  <option value="teacher">teacher</option>
-                                  <option value="student">student</option>
-                                  <option value="staff">staff</option>
-                                </select>
-                              </td>
-                              <td className="px-3 py-2 text-right">
-                                <button
-                                  title="Delete user"
-                                  onClick={async () => {
-                                    if (!window.confirm(`Delete user "${u.email}"?`)) return;
-                                    await apiFetch(`/v1/auth/users/${u.id}`, {
-                                      method: 'DELETE',
-                                      apiKey: activeProj.serviceKey,
-                                    });
-                                    await loadProjectWorkspace(activeProj);
-                                    flashStatus(`Deleted user "${u.email}"`);
-                                  }}
-                                  className={`hover:text-rose-400 ${t.muted}`}
-                                >
-                                  <Trash2 className="inline h-3.5 w-3.5" />
-                                </button>
-                              </td>
-                            </tr>
-                          ))}
-                          {users.length === 0 && (
-                            <tr>
-                              <td colSpan={4} className={`px-3 py-6 text-center ${t.muted}`}>
-                                No users registered in this project yet.
-                              </td>
-                            </tr>
-                          )}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                </div>
+                <AuthConsole
+                  anonKey={activeProj.anonKey}
+                  serviceKey={activeProj.serviceKey}
+                  users={users}
+                  onReloadUsers={() => loadProjectWorkspace(activeProj)}
+                  flashStatus={flashStatus}
+                  themeClasses={t}
+                />
               )}
 
               {/* STORAGE */}

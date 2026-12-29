@@ -12,6 +12,13 @@ interface UserRow {
   password_hash: string;
   role: string;
   metadata: Record<string, unknown>;
+  phone?: string;
+  email_verified?: boolean;
+  phone_verified?: boolean;
+  is_disabled?: boolean;
+  last_login_at?: string | null;
+  provider?: string;
+  mfa_enabled?: boolean;
   created_at: string;
 }
 
@@ -36,15 +43,22 @@ function sanitizeUser(user: UserRow) {
     id: user.id,
     projectId: user.project_id,
     email: user.email,
+    phone: user.phone ?? '',
     role: user.role,
     metadata: user.metadata,
+    emailVerified: Boolean(user.email_verified),
+    phoneVerified: Boolean(user.phone_verified),
+    isDisabled: Boolean(user.is_disabled),
+    lastLoginAt: user.last_login_at ?? null,
+    provider: user.provider ?? 'email',
+    mfaEnabled: Boolean(user.mfa_enabled),
     createdAt: user.created_at,
   };
 }
 
 async function issueTokens(user: UserRow, jwtSecret: string, db: DbClient) {
   const sid = randomUUID();
-  await db.query(`UPDATE _msb_users SET active_session_id = $1 WHERE id = $2`, [sid, user.id]);
+  await db.query(`UPDATE _msb_users SET active_session_id = $1, last_login_at = NOW() WHERE id = $2`, [sid, user.id]);
   const accessToken = signToken(
     {
       sub: user.id,
@@ -69,6 +83,15 @@ async function issueTokens(user: UserRow, jwtSecret: string, db: DbClient) {
     jwtSecret,
     '30d'
   );
+  const refreshHash = createHash('sha256').update(refreshToken).digest('hex');
+  const expiresAt = new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString();
+  await db
+    .query(
+      `INSERT INTO _msb_auth_sessions (id, project_id, user_id, refresh_hash, expires_at)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [sid, user.project_id, user.id, refreshHash, expiresAt]
+    )
+    .catch(() => {});
   return { accessToken, refreshToken };
 }
 
@@ -104,7 +127,7 @@ export function registerAuthRoutes(
         const res = await db.query<UserRow>(
           `INSERT INTO _msb_users (id, project_id, email, password_hash, role, metadata)
            VALUES ($1, $2, $3, $4, $5, $6::jsonb)
-           RETURNING id, project_id, email, password_hash, role, metadata, created_at`,
+           RETURNING *`,
           [id, projectId, email, passwordHash, role, metadata]
         );
         const user = res.rows[0];
@@ -132,8 +155,7 @@ export function registerAuthRoutes(
       const email = parsed.data.email.toLowerCase().trim();
 
       const res = await db.query<UserRow>(
-        `SELECT id, project_id, email, password_hash, role, metadata, created_at
-         FROM _msb_users
+        `SELECT * FROM _msb_users
          WHERE project_id = $1 AND email = $2
          LIMIT 1`,
         [projectId, email]
@@ -141,6 +163,9 @@ export function registerAuthRoutes(
       const user = res.rows[0];
       if (!user || !verifyPassword(parsed.data.password, user.password_hash)) {
         return reply.code(401).send({ error: 'Invalid email or password' });
+      }
+      if (user.is_disabled) {
+        return reply.code(403).send({ error: 'Account has been disabled' });
       }
 
       const tokens = await issueTokens(user, config.jwtSecret, db);
@@ -164,8 +189,7 @@ export function registerAuthRoutes(
         }
 
         const res = await db.query<UserRow>(
-          `SELECT id, project_id, email, password_hash, role, metadata, created_at
-           FROM _msb_users
+          `SELECT * FROM _msb_users
            WHERE id = $1 AND project_id = $2
            LIMIT 1`,
           [decoded.sub, decoded.projectId]
@@ -173,6 +197,25 @@ export function registerAuthRoutes(
         const user = res.rows[0];
         if (!user) {
           return reply.code(401).send({ error: 'User no longer exists' });
+        }
+        if (user.is_disabled) {
+          return reply.code(403).send({ error: 'Account has been disabled' });
+        }
+
+        const refreshHash = createHash('sha256').update(parsed.data.refreshToken).digest('hex');
+        const sessRes = await db.query<{ id: string; revoked_at: string | null; expires_at: string }>(
+          `SELECT id, revoked_at, expires_at FROM _msb_auth_sessions
+           WHERE project_id = $1 AND user_id = $2 AND refresh_hash = $3
+           LIMIT 1`,
+          [decoded.projectId, user.id, refreshHash]
+        );
+        const sess = sessRes.rows[0];
+        if (sess) {
+          if (sess.revoked_at || new Date(sess.expires_at).getTime() <= Date.now()) {
+            return reply.code(401).send({ error: 'Session has been revoked or expired' });
+          }
+          // Rotate refresh token: revoke the consumed session record
+          await db.query(`UPDATE _msb_auth_sessions SET revoked_at = NOW() WHERE id = $1`, [sess.id]);
         }
 
         const tokens = await issueTokens(user, config.jwtSecret, db);
@@ -188,8 +231,7 @@ export function registerAuthRoutes(
     { preHandler: middleware.requireUserJwt },
     async (request, reply) => {
       const res = await db.query<UserRow>(
-        `SELECT id, project_id, email, password_hash, role, metadata, created_at
-         FROM _msb_users
+        `SELECT * FROM _msb_users
          WHERE id = $1 AND project_id = $2
          LIMIT 1`,
         [request.authUser!.id, request.project!.id]
@@ -206,8 +248,7 @@ export function registerAuthRoutes(
     { preHandler: middleware.requireServiceKey },
     async (request, reply) => {
       const res = await db.query<UserRow>(
-        `SELECT id, project_id, email, password_hash, role, metadata, created_at
-         FROM _msb_users
+        `SELECT * FROM _msb_users
          WHERE project_id = $1
          ORDER BY created_at DESC`,
         [request.project!.id]
@@ -290,10 +331,14 @@ export function registerAuthRoutes(
       }
 
       const newHash = hashPassword(newPassword);
-      await db.query(`UPDATE _msb_users SET password_hash = $1 WHERE id = $2`, [
+      await db.query(`UPDATE _msb_users SET password_hash = $1, active_session_id = '', updated_at = NOW() WHERE id = $2`, [
         newHash,
         tok.user_id,
       ]);
+      await db.query(
+        `UPDATE _msb_auth_sessions SET revoked_at = NOW() WHERE project_id = $1 AND user_id = $2 AND revoked_at IS NULL`,
+        [request.project!.id, tok.user_id]
+      );
       await db.query(`DELETE FROM _msb_auth_tokens WHERE id = $1`, [tok.id]);
       return reply.send({ reset: true });
     }
@@ -387,8 +432,7 @@ export function registerAuthRoutes(
 
     const email = profile.email.toLowerCase().trim();
     const existing = await db.query<UserRow>(
-      `SELECT id, project_id, email, password_hash, role, metadata, created_at
-       FROM _msb_users WHERE project_id = $1 AND email = $2 LIMIT 1`,
+      `SELECT * FROM _msb_users WHERE project_id = $1 AND email = $2 LIMIT 1`,
       [project.id, email]
     );
 
@@ -396,9 +440,9 @@ export function registerAuthRoutes(
     if (!user) {
       const id = randomUUID();
       const inserted = await db.query<UserRow>(
-        `INSERT INTO _msb_users (id, project_id, email, password_hash, role, metadata)
-         VALUES ($1, $2, $3, $4, 'authenticated', $5::jsonb)
-         RETURNING id, project_id, email, password_hash, role, metadata, created_at`,
+        `INSERT INTO _msb_users (id, project_id, email, password_hash, role, metadata, provider, email_verified)
+         VALUES ($1, $2, $3, $4, 'authenticated', $5::jsonb, 'google', TRUE)
+         RETURNING *`,
         [
           id,
           project.id,
@@ -408,6 +452,8 @@ export function registerAuthRoutes(
         ]
       );
       user = inserted.rows[0];
+    } else if (user.is_disabled) {
+      return reply.code(403).send({ error: 'Account has been disabled' });
     }
 
     const tokens = await issueTokens(user, config.jwtSecret, db);
@@ -444,16 +490,15 @@ export function registerAuthRoutes(
       }
       const email = profile.email.toLowerCase().trim();
       const existing = await db.query<UserRow>(
-        `SELECT id, project_id, email, password_hash, role, metadata, created_at
-         FROM _msb_users WHERE project_id = $1 AND email = $2 LIMIT 1`,
+        `SELECT * FROM _msb_users WHERE project_id = $1 AND email = $2 LIMIT 1`,
         [request.project!.id, email]
       );
       let user = existing.rows[0];
       if (!user) {
         const inserted = await db.query<UserRow>(
-          `INSERT INTO _msb_users (id, project_id, email, password_hash, role, metadata)
-           VALUES ($1, $2, $3, $4, 'authenticated', $5::jsonb)
-           RETURNING id, project_id, email, password_hash, role, metadata, created_at`,
+          `INSERT INTO _msb_users (id, project_id, email, password_hash, role, metadata, provider, email_verified)
+           VALUES ($1, $2, $3, $4, 'authenticated', $5::jsonb, 'google', TRUE)
+           RETURNING *`,
           [
             randomUUID(),
             request.project!.id,
@@ -463,6 +508,8 @@ export function registerAuthRoutes(
           ]
         );
         user = inserted.rows[0];
+      } else if (user.is_disabled) {
+        return reply.code(403).send({ error: 'Account has been disabled' });
       }
       const tokens = await issueTokens(user, config.jwtSecret, db);
       return reply.send({ user: sanitizeUser(user), ...tokens });
@@ -479,9 +526,9 @@ export function registerAuthRoutes(
         return reply.code(400).send({ error: 'Role must be 2–40 characters' });
       }
       const res = await db.query<UserRow>(
-        `UPDATE _msb_users SET role = $1
+        `UPDATE _msb_users SET role = $1, updated_at = NOW()
          WHERE id = $2 AND project_id = $3
-         RETURNING id, project_id, email, password_hash, role, metadata, created_at`,
+         RETURNING *`,
         [parsed.data.role.trim(), id, request.project!.id]
       );
       if (!res.rows[0]) {

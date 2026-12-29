@@ -217,6 +217,8 @@ export class QueryBuilder<T = Record<string, unknown>> {
 
 export class StackwireClient {
   private accessToken?: string;
+  private refreshToken?: string;
+  private currentUser?: unknown;
   private readonly cleanUrl: string;
 
   constructor(url: string, private readonly apiKey: string) {
@@ -225,6 +227,18 @@ export class StackwireClient {
 
   setAccessToken(token: string | undefined) {
     this.accessToken = token;
+  }
+
+  setSession(session: { accessToken?: string; refreshToken?: string; user?: unknown } | null) {
+    if (!session) {
+      this.accessToken = undefined;
+      this.refreshToken = undefined;
+      this.currentUser = undefined;
+      return;
+    }
+    this.accessToken = session.accessToken;
+    this.refreshToken = session.refreshToken;
+    this.currentUser = session.user;
   }
 
   from<T = Record<string, unknown>>(table: string) {
@@ -249,7 +263,7 @@ export class StackwireClient {
         error?: string;
       };
       if (!res.ok) throw new Error(json.error ?? 'Signup failed');
-      if (json.accessToken) this.accessToken = json.accessToken;
+      this.setSession(json);
       return json;
     },
 
@@ -266,7 +280,121 @@ export class StackwireClient {
         error?: string;
       };
       if (!res.ok) throw new Error(json.error ?? 'Login failed');
-      if (json.accessToken) this.accessToken = json.accessToken;
+      this.setSession(json);
+      return json;
+    },
+
+    signInWithOtp: async (payload: {
+      email?: string;
+      phone?: string;
+      purpose?: 'login' | 'signup' | 'verify_email' | 'verify_phone' | 'reset' | 'change_email' | 'change_phone';
+    }) => {
+      const res = await fetch(`${this.cleanUrl}/v1/auth/otp/request`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-api-key': this.apiKey },
+        body: JSON.stringify(payload),
+      });
+      const json = (await res.json()) as {
+        challengeId?: string;
+        channel?: 'email' | 'sms';
+        expiresInSeconds?: number;
+        resendCooldownSeconds?: number;
+        deliveryStatus?: string;
+        message?: string;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(json.message ?? json.error ?? 'OTP request failed');
+      return json;
+    },
+
+    verifyOtp: async (payload: {
+      email?: string;
+      phone?: string;
+      code: string;
+      purpose?: 'login' | 'signup' | 'verify_email' | 'verify_phone' | 'reset' | 'change_email' | 'change_phone';
+    }) => {
+      const res = await fetch(`${this.cleanUrl}/v1/auth/otp/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-api-key': this.apiKey },
+        body: JSON.stringify(payload),
+      });
+      const json = (await res.json()) as {
+        verified?: boolean;
+        user?: unknown;
+        accessToken?: string;
+        refreshToken?: string;
+        sessionId?: string;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(json.error ?? 'OTP verification failed');
+      this.setSession(json);
+      return json;
+    },
+
+    resend: async (payload: {
+      email?: string;
+      phone?: string;
+      purpose?: 'login' | 'signup' | 'verify_email' | 'verify_phone' | 'reset' | 'change_email' | 'change_phone';
+    }) => {
+      const res = await fetch(`${this.cleanUrl}/v1/auth/otp/resend`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-api-key': this.apiKey },
+        body: JSON.stringify(payload),
+      });
+      const json = (await res.json()) as {
+        challengeId?: string;
+        deliveryStatus?: string;
+        message?: string;
+        retryAfterSeconds?: number;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(json.message ?? json.error ?? 'OTP resend failed');
+      return json;
+    },
+
+    getSession: () => {
+      if (!this.accessToken) return { session: null };
+      return {
+        session: {
+          accessToken: this.accessToken,
+          refreshToken: this.refreshToken,
+          user: this.currentUser ?? null,
+        },
+      };
+    },
+
+    refreshSession: async (overrideRefreshToken?: string) => {
+      const tokenToUse = overrideRefreshToken ?? this.refreshToken;
+      if (!tokenToUse) throw new Error('No refresh token available');
+      const res = await fetch(`${this.cleanUrl}/v1/auth/refresh`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-api-key': this.apiKey },
+        body: JSON.stringify({ refreshToken: tokenToUse }),
+      });
+      const json = (await res.json()) as {
+        user?: unknown;
+        accessToken?: string;
+        refreshToken?: string;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(json.error ?? 'Session refresh failed');
+      this.setSession(json);
+      return json;
+    },
+
+    signOut: async () => {
+      const token = this.accessToken;
+      this.setSession(null);
+      if (!token) return { signedOut: true };
+      const res = await fetch(`${this.cleanUrl}/v1/auth/logout`, {
+        method: 'POST',
+        headers: {
+          'x-api-key': this.apiKey,
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      const json = (await res.json()) as { signedOut?: boolean; error?: string };
+      if (!res.ok) throw new Error(json.error ?? 'Sign out failed');
       return json;
     },
 
@@ -279,6 +407,22 @@ export class StackwireClient {
       });
       const json = (await res.json()) as { user?: unknown; error?: string };
       if (!res.ok) throw new Error(json.error ?? 'Failed to fetch user');
+      if (json.user) this.currentUser = json.user;
+      return json;
+    },
+
+    updatePassword: async (payload: { currentPassword: string; newPassword: string }) => {
+      const res = await fetch(`${this.cleanUrl}/v1/auth/password`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': this.apiKey,
+          ...(this.accessToken ? { Authorization: `Bearer ${this.accessToken}` } : {}),
+        },
+        body: JSON.stringify(payload),
+      });
+      const json = (await res.json()) as { updated?: boolean; error?: string };
+      if (!res.ok) throw new Error(json.error ?? 'Password update failed');
       return json;
     },
 
@@ -295,7 +439,7 @@ export class StackwireClient {
         error?: string;
       };
       if (!res.ok) throw new Error(json.error ?? 'Google sign-in failed');
-      if (json.accessToken) this.accessToken = json.accessToken;
+      this.setSession(json);
       return json;
     },
 

@@ -7,6 +7,7 @@ import { createDbClient, type DbClient } from './db/client.js';
 import { runMigrations } from './db/migrations.js';
 import { createAuthMiddleware } from './middleware/auth.js';
 import { registerAiRoutes } from './routes/ai.js';
+import { registerAuthAdvancedRoutes } from './routes/auth-advanced.js';
 import { registerAuthRoutes } from './routes/auth.js';
 import { registerBackupRoutes } from './routes/backups.js';
 import { registerBillingRoutes } from './routes/billing.js';
@@ -135,6 +136,11 @@ export async function buildApp(options: BuildAppOptions) {
   registerBillingRoutes(app, db, config);
   registerBackupRoutes(app, db, auth.requireAdminSecret);
   registerAuthRoutes(app, db, config, {
+    requireProjectKey: auth.requireProjectKey,
+    requireServiceKey: auth.requireServiceKey,
+    requireUserJwt: auth.requireUserJwt,
+  });
+  registerAuthAdvancedRoutes(app, db, config, {
     requireProjectKey: auth.requireProjectKey,
     requireServiceKey: auth.requireServiceKey,
     requireUserJwt: auth.requireUserJwt,

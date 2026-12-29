@@ -1,7 +1,8 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import cors from '@fastify/cors';
 import websocket from '@fastify/websocket';
 import Fastify from 'fastify';
-import type { AppConfig } from './config.js';
+import { loadConfig, type AppConfig } from './config.js';
 import { createDbClient, type DbClient } from './db/client.js';
 import { runMigrations } from './db/migrations.js';
 import { createAuthMiddleware } from './middleware/auth.js';
@@ -161,4 +162,21 @@ export async function buildApp(options: BuildAppOptions) {
   });
 
   return { app, db };
+}
+
+let vercelAppPromise: ReturnType<typeof buildApp> | null = null;
+
+async function getVercelApp() {
+  if (!vercelAppPromise) {
+    vercelAppPromise = buildApp({ config: loadConfig(), logger: false }).then(async (built) => {
+      await built.app.ready();
+      return built;
+    });
+  }
+  return vercelAppPromise;
+}
+
+export default async function handler(req: IncomingMessage, res: ServerResponse) {
+  const { app } = await getVercelApp();
+  app.server.emit('request', req, res);
 }

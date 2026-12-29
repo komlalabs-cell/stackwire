@@ -43,7 +43,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { API_BASE, apiFetch } from '@/lib/api';
+import { API_BASE, STACKWIRE_RELEASE, apiFetch } from '@/lib/api';
 
 type DashTab =
   | 'overview'
@@ -156,6 +156,7 @@ export default function DeveloperDashboardPage() {
   const [fullName, setFullName] = useState('');
   const [resetToken, setResetToken] = useState('');
   const [resetNewPassword, setResetNewPassword] = useState('');
+  const [showAuthPassword, setShowAuthPassword] = useState(false);
   const [authError, setAuthError] = useState('');
   const [authNotice, setAuthNotice] = useState('');
   const [googleOAuthEnabled, setGoogleOAuthEnabled] = useState(false);
@@ -769,7 +770,12 @@ export default function DeveloperDashboardPage() {
                 <Database className="h-5 w-5" />
               </div>
               <div>
-                <h1 className={`text-lg font-bold ${t.heading}`}>Stackwire Studio</h1>
+                <h1 className={`text-lg font-bold ${t.heading}`}>
+                  Stackwire Studio{' '}
+                  <span className="ml-1 rounded bg-emerald-500/15 px-1.5 py-0.5 align-middle font-mono text-[10px] font-semibold text-emerald-500">
+                    {STACKWIRE_RELEASE.split(' · ')[0]}
+                  </span>
+                </h1>
                 <p className={`text-xs ${t.muted}`}>Postgres, Auth, Storage, Realtime &amp; MCP</p>
               </div>
             </div>
@@ -864,14 +870,24 @@ export default function DeveloperDashboardPage() {
                 onChange={(e) => setResetToken(e.target.value)}
                 className={`w-full rounded-lg border px-3 py-2 text-xs font-mono ${t.input}`}
               />
-              <input
-                type="password"
-                minLength={6}
-                placeholder="New password (min 6 chars)"
-                value={resetNewPassword}
-                onChange={(e) => setResetNewPassword(e.target.value)}
-                className={`w-full rounded-lg border px-3 py-2 text-sm ${t.input}`}
-              />
+              <div className="relative">
+                <input
+                  type={showAuthPassword ? 'text' : 'password'}
+                  minLength={6}
+                  placeholder="New password (min 6 chars)"
+                  value={resetNewPassword}
+                  onChange={(e) => setResetNewPassword(e.target.value)}
+                  className={`w-full rounded-lg border px-3 py-2 pr-10 text-sm ${t.input}`}
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowAuthPassword((s) => !s)}
+                  title={showAuthPassword ? 'Hide password' : 'Show password'}
+                  className={`absolute right-2.5 top-2.5 ${t.muted} hover:text-emerald-500`}
+                >
+                  {showAuthPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </div>
               <button
                 type="button"
                 onClick={async () => {
@@ -911,15 +927,25 @@ export default function DeveloperDashboardPage() {
                   onChange={(e) => setEmail(e.target.value)}
                   className={`w-full rounded-lg border px-3 py-2 text-sm ${t.input}`}
                 />
-                <input
-                  type="password"
-                  required
-                  minLength={6}
-                  placeholder="Password (min 6 chars)"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  className={`w-full rounded-lg border px-3 py-2 text-sm ${t.input}`}
-                />
+                <div className="relative">
+                  <input
+                    type={showAuthPassword ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    placeholder="Password (min 6 chars)"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    className={`w-full rounded-lg border px-3 py-2 pr-10 text-sm ${t.input}`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowAuthPassword((s) => !s)}
+                    title={showAuthPassword ? 'Hide password' : 'Show password'}
+                    className={`absolute right-2.5 top-2.5 ${t.muted} hover:text-emerald-500`}
+                  >
+                    {showAuthPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
                 <button className="w-full rounded-lg bg-emerald-500 py-2.5 text-sm font-bold text-zinc-950 transition hover:bg-emerald-400">
                   {authMode === 'signup' ? 'Create Free Account' : 'Sign In'}
                 </button>

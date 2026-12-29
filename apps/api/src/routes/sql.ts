@@ -20,12 +20,14 @@ const BLOCKED_SQL_PATTERNS = [
 export function registerSqlRoutes(
   app: FastifyInstance,
   db: DbClient,
-  requireServiceKey: (req: any, rep: any) => Promise<unknown>
+  requireServiceKey: (req: any, rep: any) => Promise<unknown>,
+  trustedExecution: boolean
 ) {
   app.post(
     '/v1/sql',
     { preHandler: requireServiceKey },
     async (request, reply) => {
+      if (!trustedExecution) return reply.code(503).send({ error: 'SQL execution is disabled on this deployment' });
       const parsed = sqlBodySchema.safeParse(request.body);
       if (!parsed.success) {
         return reply.code(400).send({ error: 'Validation failed', details: parsed.error.flatten() });
@@ -40,8 +42,10 @@ export function registerSqlRoutes(
       const schemaIdent = quoteIdent(projectSchemaName(request.project!.id), 'schema');
 
       try {
-        await db.exec(`SET search_path TO ${schemaIdent}, public`);
-        const result = await db.query(parsed.data.query, parsed.data.params);
+        const result = await db.transaction(async (tx) => {
+          await tx.exec(`SET LOCAL search_path TO ${schemaIdent}, public`);
+          return tx.query(parsed.data.query, parsed.data.params);
+        });
         return reply.send({
           rows: result.rows,
           rowCount: result.rowCount,
@@ -51,8 +55,6 @@ export function registerSqlRoutes(
           error: err?.message ?? 'SQL execution failed',
           code: err?.code,
         });
-      } finally {
-        await db.exec(`SET search_path TO public`).catch(() => {});
       }
     }
   );

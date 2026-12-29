@@ -1,7 +1,18 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
+import { z } from 'zod';
 import type { DbClient } from '../db/client.js';
 import type { ProjectRecord } from '../types.js';
+
+const privatePrefix = 'private:';
+const channelSchema = z.string().trim().min(1).max(180);
+const roomSchema = z.object({ userIds: z.array(z.string().uuid()).min(2).max(100) });
+const messageSchema = z.object({
+  channel: channelSchema,
+  event: z.string().min(1).max(100).default('message'),
+  payload: z.unknown().default({}),
+});
+const historySchema = z.object({ channel: channelSchema, limit: z.coerce.number().int().min(1).max(200).default(50) });
 
 export interface SocketLike {
   readyState: number;
@@ -15,16 +26,18 @@ interface ClientEntry {
   socket: SocketLike;
   projectId: string;
   channels: Set<string>;
+  service: boolean;
 }
 
 export class RealtimeHub {
   private clients = new Set<ClientEntry>();
 
-  addClient(socket: SocketLike, projectId: string, initialChannels: string[] = ['*']) {
+  addClient(socket: SocketLike, projectId: string, initialChannels: string[] = ['*'], service = false) {
     const entry: ClientEntry = {
       socket,
       projectId,
       channels: new Set(initialChannels),
+      service,
     };
     this.clients.add(entry);
 
@@ -37,6 +50,7 @@ export class RealtimeHub {
           payload?: unknown;
         };
 
+        if (typeof msg.channel !== 'string' || msg.channel.startsWith(privatePrefix)) return;
         if (msg.type === 'subscribe' && msg.channel) {
           entry.channels.add(msg.channel);
           socket.send(JSON.stringify({ type: 'subscribed', channel: msg.channel }));
@@ -60,10 +74,12 @@ export class RealtimeHub {
     });
   }
 
-  broadcast(projectId: string, channel: string, data: unknown) {
+  broadcast(projectId: string, channel: string, data: unknown, serviceOnly = false) {
+    if (channel.startsWith(privatePrefix)) return;
     const serialized = JSON.stringify(data);
     for (const client of this.clients) {
       if (client.projectId !== projectId) continue;
+      if (serviceOnly && !client.service) continue;
       if (!client.channels.has(channel) && !client.channels.has('*')) continue;
       if (client.socket.readyState === 1) {
         client.socket.send(serialized);
@@ -91,7 +107,7 @@ export function registerRealtimeRoutes(
     }
 
     const res = await db.query<ProjectRecord>(
-      `SELECT id FROM _msb_projects WHERE anon_key = $1 OR service_key = $1 LIMIT 1`,
+      `SELECT id, service_key FROM _msb_projects WHERE anon_key = $1 OR service_key = $1 LIMIT 1`,
       [apiKey]
     );
     if (!res.rows[0]) {
@@ -100,7 +116,11 @@ export function registerRealtimeRoutes(
     }
 
     const channels = query.channel ? [query.channel] : ['*'];
-    hub.addClient(socket as unknown as SocketLike, res.rows[0].id, channels);
+    if (channels.some((channel) => channel.startsWith(privatePrefix))) {
+      socket.close(4003, 'Private room messages are available through authenticated HTTP');
+      return;
+    }
+    hub.addClient(socket as unknown as SocketLike, res.rows[0].id, channels, apiKey === res.rows[0].service_key);
     socket.send(
       JSON.stringify({
         type: 'connected',
@@ -112,21 +132,55 @@ export function registerRealtimeRoutes(
 
   if (!requireProjectKey) return;
 
+  async function canAccessRoom(projectId: string, channel: string, userId?: string) {
+    if (!channel.startsWith(privatePrefix)) return true;
+    const room = z.string().uuid().safeParse(channel.slice(privatePrefix.length));
+    if (!room.success || !userId) return false;
+    const membership = await db.query(
+      `SELECT 1 FROM _msb_private_room_members WHERE project_id = $1 AND room_id = $2 AND user_id = $3`,
+      [projectId, room.data, userId]
+    );
+    return membership.rows.length > 0;
+  }
+
+  app.post('/v1/realtime/rooms', { preHandler: requireProjectKey }, async (request, reply) => {
+    if (request.keyRole !== 'service') return reply.code(403).send({ error: 'Service key required' });
+    const parsed = roomSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: 'Provide between 2 and 100 project user IDs' });
+    const userIds = [...new Set(parsed.data.userIds.map((id) => id.toLowerCase()))];
+    if (userIds.length < 2) return reply.code(400).send({ error: 'A room needs at least two distinct members' });
+    const roomId = randomUUID();
+    const projectId = request.project!.id;
+    const created = await db.transaction(async (tx) => {
+      const members = await tx.query(
+        `SELECT id FROM _msb_users WHERE project_id = $1 AND id = ANY($2::uuid[]) FOR KEY SHARE`,
+        [projectId, userIds]
+      );
+      if (members.rows.length !== userIds.length) return false;
+      await tx.query(
+        `INSERT INTO _msb_private_room_members (project_id, room_id, user_id)
+         SELECT $1, $2, member FROM unnest($3::uuid[]) AS members(member)`,
+        [projectId, roomId, userIds]
+      );
+      return true;
+    });
+    if (!created) return reply.code(400).send({ error: 'All room members must belong to this project' });
+    return reply.code(201).send({ room: { id: roomId, channel: `${privatePrefix}${roomId}` } });
+  });
+
   // HTTP Realtime Publish (works on both VPS and Serverless hosts like Vercel!)
   app.post(
     '/v1/realtime/publish',
     { preHandler: requireProjectKey },
     async (request, reply) => {
-      const { channel, event = 'message', payload = {} } = (request.body ?? {}) as {
-        channel?: string;
-        event?: string;
-        payload?: unknown;
-      };
-      if (!channel) {
-        return reply.code(400).send({ error: 'channel is required' });
-      }
+      const parsed = messageSchema.safeParse(request.body);
+      if (!parsed.success) return reply.code(400).send({ error: 'Invalid channel or event' });
+      const { channel, event, payload } = parsed.data;
       const id = randomUUID();
       const projectId = request.project!.id;
+      if (!(await canAccessRoom(projectId, channel, request.authUser?.id))) {
+        return reply.code(403).send({ error: 'Private room membership required' });
+      }
       const senderId = request.authUser?.id ?? 'anonymous';
 
       const res = await db.query(
@@ -153,21 +207,19 @@ export function registerRealtimeRoutes(
     '/v1/realtime/messages',
     { preHandler: requireProjectKey },
     async (request, reply) => {
-      const { channel, limit = '50' } = (request.query ?? {}) as {
-        channel?: string;
-        limit?: string;
-      };
-      if (!channel) {
-        return reply.code(400).send({ error: 'channel query parameter is required' });
+      const parsed = historySchema.safeParse(request.query);
+      if (!parsed.success) return reply.code(400).send({ error: 'Invalid channel or message limit' });
+      const { channel, limit } = parsed.data;
+      if (!(await canAccessRoom(request.project!.id, channel, request.authUser?.id))) {
+        return reply.code(403).send({ error: 'Private room membership required' });
       }
-      const lim = Math.min(Math.max(Number(limit) || 50, 1), 200);
       const res = await db.query(
         `SELECT id, channel, event, sender_id, payload, created_at
          FROM _msb_realtime_messages
          WHERE project_id = $1 AND channel = $2
-         ORDER BY created_at DESC
-         LIMIT ${lim}`,
-        [request.project!.id, channel]
+         ORDER BY created_at DESC, id DESC
+         LIMIT $3`,
+        [request.project!.id, channel, limit]
       );
       return reply.send({ messages: res.rows.reverse() });
     }

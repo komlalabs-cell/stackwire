@@ -8,6 +8,7 @@ export interface AppConfig {
   storageDir: string;
   jwtSecret: string;
   adminSecret: string;
+  trustedExecution: boolean;
   s3Endpoint: string | undefined;
   s3Region: string;
   s3Bucket: string | undefined;
@@ -18,7 +19,7 @@ export interface AppConfig {
 
 export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   const isVercel = Boolean(process.env.VERCEL);
-  return {
+  const config = {
     port: Number(process.env.PORT ?? 4000),
     host: process.env.HOST ?? '0.0.0.0',
     databaseUrl: process.env.DATABASE_URL || undefined,
@@ -26,6 +27,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     storageDir: process.env.STORAGE_DIR ?? (isVercel ? '/tmp/storage' : './data/storage'),
     jwtSecret: process.env.JWT_SECRET ?? 'dev-jwt-secret-change-in-production',
     adminSecret: process.env.ADMIN_SECRET ?? 'dev-admin-secret-change-in-production',
+    trustedExecution: process.env.STACKWIRE_TRUSTED_EXECUTION === 'true',
     s3Endpoint: process.env.S3_ENDPOINT || process.env.AWS_ENDPOINT_URL_S3 || undefined,
     s3Region: process.env.S3_REGION ?? process.env.AWS_REGION ?? 'auto',
     s3Bucket: process.env.S3_BUCKET || undefined,
@@ -34,4 +36,14 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     resendApiKey: process.env.RESEND_API_KEY || undefined,
     ...overrides,
   };
+  if (isVercel || process.env.NODE_ENV === 'production') {
+    if (!config.databaseUrl) throw new Error('Set DATABASE_URL to a persistent PostgreSQL database before starting production');
+    for (const [name, secret] of [['JWT_SECRET', config.jwtSecret], ['ADMIN_SECRET', config.adminSecret]]) {
+      if (secret.trim().length < 32 || /^(dev-|change[-_ ])/i.test(secret.trim())) {
+        throw new Error(`Set ${name} to a unique production secret of at least 32 characters`);
+      }
+    }
+    if (config.jwtSecret === config.adminSecret) throw new Error('JWT_SECRET and ADMIN_SECRET must be different');
+  }
+  return config;
 }

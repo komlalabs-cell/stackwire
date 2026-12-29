@@ -18,6 +18,10 @@ const uploadJsonSchema = z.object({
   contentBase64: z.string().min(1),
   mimeType: z.string().min(1).max(120).optional().default('application/octet-stream'),
 });
+const signObjectSchema = z.object({
+  path: z.string().min(1).max(300),
+  expiresInSeconds: z.number().int().min(10).max(604800).default(3600),
+});
 
 function sanitizeObjectPath(rawPath: string): string {
   const cleaned = rawPath.replace(/\\/g, '/').replace(/^\/+/, '');
@@ -38,6 +42,11 @@ export function registerStorageRoutes(
   }
 ) {
   const driver = createStorageDriver(config, db);
+
+  function signature(projectId: string, bucket: string, path: string, id: string, expires: number) {
+    return createHmac('sha256', config.jwtSecret)
+      .update(JSON.stringify(['storage-v2', projectId, bucket, path, id, expires])).digest('base64url');
+  }
 
   app.post(
     '/v1/storage/buckets',
@@ -108,6 +117,9 @@ export function registerStorageRoutes(
     async (request, reply) => {
       const { bucket } = request.params as { bucket: string };
       const projectId = request.project!.id;
+      const service = request.keyRole === 'service';
+      const owner = request.authUser?.id ?? null;
+      if (!service && !owner) return reply.code(401).send({ error: 'Sign in to upload files' });
 
       const bucketRes = await db.query(
         `SELECT id FROM _msb_buckets WHERE project_id = $1 AND name = $2 LIMIT 1`,
@@ -139,19 +151,23 @@ export function registerStorageRoutes(
       if (quotaErr) {
         return reply.code(402).send({ error: quotaErr });
       }
-      await driver.putObject(projectId, bucket, safePath, buffer, parsed.data.mimeType);
-
       const id = randomUUID();
-      const res = await db.query(
-        `INSERT INTO _msb_objects (id, project_id, bucket_name, object_path, mime_type, size_bytes)
-         VALUES ($1, $2, $3, $4, $5, $6)
-         ON CONFLICT (project_id, bucket_name, object_path)
-         DO UPDATE SET mime_type = EXCLUDED.mime_type, size_bytes = EXCLUDED.size_bytes
-         RETURNING id, bucket_name, object_path, mime_type, size_bytes, created_at`,
-        [id, projectId, bucket, safePath, parsed.data.mimeType, buffer.length]
-      );
-
-      const row = res.rows[0] as any;
+      const mimeType = parsed.data.mimeType;
+      const row = await db.transaction(async (tx) => {
+        const res = await tx.query<{ id: string; bucket_name: string; object_path: string; mime_type: string; size_bytes: number; created_at: string }>(
+          `INSERT INTO _msb_objects (id, project_id, bucket_name, object_path, mime_type, size_bytes, owner_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           ON CONFLICT (project_id, bucket_name, object_path) DO UPDATE SET
+             mime_type = EXCLUDED.mime_type, size_bytes = EXCLUDED.size_bytes
+           WHERE $8::boolean OR _msb_objects.owner_id = EXCLUDED.owner_id
+           RETURNING id, bucket_name, object_path, mime_type, size_bytes, created_at`,
+          [id, projectId, bucket, safePath, mimeType, buffer.length, owner, service]
+        );
+        if (!res.rows[0]) return null;
+        await driver.putObject(projectId, bucket, safePath, buffer, mimeType, tx);
+        return res.rows[0];
+      });
+      if (!row) return reply.code(403).send({ error: 'Only the file owner can overwrite it' });
       return reply.code(201).send({
         object: {
           id: row.id,
@@ -171,11 +187,12 @@ export function registerStorageRoutes(
     async (request, reply) => {
       const { bucket } = request.params as { bucket: string };
       const res = await db.query(
-        `SELECT id, bucket_name, object_path, mime_type, size_bytes, created_at
-         FROM _msb_objects
-         WHERE project_id = $1 AND bucket_name = $2
-         ORDER BY created_at DESC`,
-        [request.project!.id, bucket]
+        `SELECT o.id, o.bucket_name, o.object_path, o.mime_type, o.size_bytes, o.created_at
+         FROM _msb_objects o JOIN _msb_buckets b ON b.project_id = o.project_id AND b.name = o.bucket_name
+         WHERE o.project_id = $1 AND o.bucket_name = $2
+           AND (b.is_public OR $3::boolean OR o.owner_id = $4::uuid)
+         ORDER BY o.created_at DESC`,
+        [request.project!.id, bucket, request.keyRole === 'service', request.authUser?.id ?? null]
       );
       return reply.send({
         files: res.rows.map((r: any) => ({
@@ -195,25 +212,30 @@ export function registerStorageRoutes(
     { preHandler: middleware.requireProjectKey },
     async (request, reply) => {
       const { bucket } = request.params as { bucket: string };
-      const body = (request.body ?? {}) as { path?: string; expiresInSeconds?: number };
-      if (!body.path) {
-        return reply.code(400).send({ error: 'path is required' });
-      }
+      const parsed = signObjectSchema.safeParse(request.body);
+      if (!parsed.success) return reply.code(400).send({ error: 'Invalid path or expiration' });
       let safePath: string;
       try {
-        safePath = sanitizeObjectPath(body.path);
+        safePath = sanitizeObjectPath(parsed.data.path);
       } catch (err: any) {
         return reply.code(400).send({ error: err.message });
       }
-      const ttl = Math.min(Math.max(Number(body.expiresInSeconds ?? 3600), 10), 86400 * 7);
-      const exp = Math.floor(Date.now() / 1000) + ttl;
-      const payload = `${request.project!.id}:${bucket}:${safePath}:${exp}`;
-      const sig = createHmac('sha256', config.jwtSecret).update(payload).digest('base64url');
-      const token = `${request.project!.id}.${exp}.${sig}`;
+      const projectId = request.project!.id;
+      const object = await db.query<{ id: string }>(
+        `SELECT o.id FROM _msb_objects o
+         JOIN _msb_buckets b ON b.project_id = o.project_id AND b.name = o.bucket_name
+         WHERE o.project_id = $1 AND o.bucket_name = $2 AND o.object_path = $3
+           AND (b.is_public OR $4::boolean OR o.owner_id = $5::uuid)`,
+        [projectId, bucket, safePath, request.keyRole === 'service', request.authUser?.id ?? null]
+      );
+      const id = object.rows[0]?.id;
+      if (!id) return reply.code(404).send({ error: 'File not found' });
+      const exp = Math.floor(Date.now() / 1000) + parsed.data.expiresInSeconds;
+      const token = `${projectId}.${id}.${exp}.${signature(projectId, bucket, safePath, id, exp)}`;
       return reply.send({
         token,
         expiresAt: new Date(exp * 1000).toISOString(),
-        signedUrl: `/v1/storage/buckets/${bucket}/files/${safePath}?token=${encodeURIComponent(token)}`,
+        signedUrl: `/v1/storage/buckets/${bucket}/files/${safePath.split('/').map(encodeURIComponent).join('/')}?token=${encodeURIComponent(token)}`,
       });
     }
   );
@@ -222,7 +244,7 @@ export function registerStorageRoutes(
     '/v1/storage/buckets/:bucket/files/*',
     async (request, reply) => {
       const params = request.params as { bucket: string; '*': string };
-      const query = (request.query ?? {}) as { token?: string };
+      const query = (request.query ?? {}) as { token?: string; project?: string };
 
       let safePath: string;
       try {
@@ -232,20 +254,21 @@ export function registerStorageRoutes(
       }
 
       let projectId: string | undefined;
+      let signedId: string | undefined;
 
       if (query.token) {
         const parts = query.token.split('.');
-        if (parts.length === 3) {
-          const [pid, expStr, sig] = parts;
+        if (parts.length === 4) {
+          const [pid, id, expStr, sig] = parts;
           const exp = Number(expStr);
-          if (exp > Math.floor(Date.now() / 1000)) {
-            const expected = createHmac('sha256', config.jwtSecret)
-              .update(`${pid}:${params.bucket}:${safePath}:${exp}`)
-              .digest('base64url');
+          if (Number.isSafeInteger(exp) && exp > Math.floor(Date.now() / 1000) &&
+              z.string().uuid().safeParse(pid).success && z.string().uuid().safeParse(id).success) {
+            const expected = signature(pid, params.bucket, safePath, id, exp);
             const a = Buffer.from(sig);
             const b = Buffer.from(expected);
             if (a.length === b.length && timingSafeEqual(a, b)) {
               projectId = pid;
+              signedId = id;
             }
           }
         }
@@ -257,26 +280,36 @@ export function registerStorageRoutes(
         if (reply.sent) return;
         projectId = request.project!.id;
       } else {
+        if (query.project && !z.string().uuid().safeParse(query.project).success) {
+          return reply.code(400).send({ error: 'Invalid project ID' });
+        }
         const pubBucket = await db.query<{ project_id: string }>(
-          `SELECT project_id FROM _msb_buckets WHERE name = $1 AND is_public = TRUE LIMIT 1`,
-          [params.bucket]
+          `SELECT project_id FROM _msb_buckets WHERE name = $1 AND is_public = TRUE
+             AND ($2::uuid IS NULL OR project_id = $2) LIMIT 2`,
+          [params.bucket, query.project ?? null]
         );
         if (!pubBucket.rows[0]) {
           return reply.code(401).send({ error: 'Missing project API key or signed token' });
         }
+        if (pubBucket.rows.length > 1) return reply.code(400).send({ error: 'Project ID is required for this bucket' });
         projectId = pubBucket.rows[0].project_id;
       }
 
-      const objRes = await db.query<{ mime_type: string }>(
-        `SELECT mime_type FROM _msb_objects
-         WHERE project_id = $1 AND bucket_name = $2 AND object_path = $3 LIMIT 1`,
-        [projectId, params.bucket, safePath]
+      const objRes = await db.query<{ mime_type: string; is_public: boolean }>(
+        `SELECT o.mime_type, b.is_public FROM _msb_objects o
+         JOIN _msb_buckets b ON b.project_id = o.project_id AND b.name = o.bucket_name
+         WHERE o.project_id = $1 AND o.bucket_name = $2 AND o.object_path = $3
+           AND (($4::uuid IS NOT NULL AND o.id = $4)
+             OR ($4::uuid IS NULL AND (b.is_public OR $5::boolean OR o.owner_id = $6::uuid)))`,
+        [projectId, params.bucket, safePath, signedId ?? null, request.keyRole === 'service', request.authUser?.id ?? null]
       );
       if (objRes.rows.length === 0) {
         return reply.code(404).send({ error: 'File not found' });
       }
 
       const fileBuffer = await driver.getObject(projectId, params.bucket, safePath);
+      reply.header('Content-Security-Policy', 'sandbox');
+      if (!objRes.rows[0].is_public) reply.header('Cache-Control', 'private, no-store');
       return reply.header('Content-Type', objRes.rows[0].mime_type).send(fileBuffer);
     }
   );
@@ -295,17 +328,21 @@ export function registerStorageRoutes(
         return reply.code(400).send({ error: err.message });
       }
 
-      const del = await db.query(
-        `DELETE FROM _msb_objects
-         WHERE project_id = $1 AND bucket_name = $2 AND object_path = $3
-         RETURNING id`,
-        [projectId, params.bucket, safePath]
-      );
-      if (del.rows.length === 0) {
+      const deleted = await db.transaction(async (tx) => {
+        const del = await tx.query(
+          `DELETE FROM _msb_objects
+           WHERE project_id = $1 AND bucket_name = $2 AND object_path = $3
+             AND ($4::boolean OR owner_id = $5::uuid) RETURNING id`,
+          [projectId, params.bucket, safePath, request.keyRole === 'service', request.authUser?.id ?? null]
+        );
+        if (!del.rows.length) return false;
+        await driver.deleteObject(projectId, params.bucket, safePath, tx);
+        return true;
+      });
+      if (!deleted) {
         return reply.code(404).send({ error: 'File not found' });
       }
 
-      await driver.deleteObject(projectId, params.bucket, safePath);
       return reply.send({ deleted: safePath });
     }
   );

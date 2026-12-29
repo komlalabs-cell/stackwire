@@ -16,6 +16,8 @@ services:
       context: .
       dockerfile: Dockerfile
       target: api
+      args:
+        STACKWIRE_BUILD_ID: ${STACKWIRE_BUILD_ID:-}
     restart: unless-stopped
     depends_on:
       - postgres
@@ -37,6 +39,7 @@ services:
       target: web
       args:
         NEXT_PUBLIC_API_URL: http://localhost:4000
+        STACKWIRE_BUILD_ID: ${STACKWIRE_BUILD_ID:-}
     restart: unless-stopped
     depends_on:
       - api

@@ -183,6 +183,11 @@ export class QueryBuilder<T = Record<string, unknown>> {
 
     let ws: WebSocket | null = null;
     let pollTimer: ReturnType<typeof setInterval> | null = null;
+    const startPolling = () => {
+      if (!pollTimer && !closed) pollTimer = setInterval(refresh, pollIntervalMs);
+    };
+    // Protected tables do not publish row changes to sockets opened with a public key.
+    if (this.getToken()) startPolling();
 
     if (typeof WebSocket !== 'undefined') {
       try {
@@ -193,16 +198,13 @@ export class QueryBuilder<T = Record<string, unknown>> {
           )}`
         );
         ws.onmessage = () => refresh();
-        ws.onerror = () => {
-          if (!pollTimer && !closed) {
-            pollTimer = setInterval(refresh, pollIntervalMs);
-          }
-        };
+        ws.onerror = startPolling;
+        ws.onclose = startPolling;
       } catch {
-        pollTimer = setInterval(refresh, pollIntervalMs);
+        startPolling();
       }
     } else {
-      pollTimer = setInterval(refresh, pollIntervalMs);
+      startPolling();
     }
 
     return () => {
@@ -309,6 +311,16 @@ export class StackwireClient {
   };
 
   realtime = {
+    createPrivateRoom: async (userIds: string[]) => {
+      const res = await fetch(`${this.cleanUrl}/v1/realtime/rooms`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-api-key': this.apiKey },
+        body: JSON.stringify({ userIds }),
+      });
+      const result = await res.json() as { room?: { id: string; channel: string }; error?: string };
+      if (!res.ok || !result.room) throw new Error(result.error ?? 'Could not create private room');
+      return result.room;
+    },
     publish: async (channel: string, event: string, payload: unknown) => {
       const res = await fetch(`${this.cleanUrl}/v1/realtime/publish`, {
         method: 'POST',
@@ -324,7 +336,7 @@ export class StackwireClient {
     fetchMessages: async (channel: string, limit = 50) => {
       const res = await fetch(
         `${this.cleanUrl}/v1/realtime/messages?channel=${encodeURIComponent(channel)}&limit=${limit}`,
-        { headers: { 'x-api-key': this.apiKey } }
+        { headers: { 'x-api-key': this.apiKey, ...(this.accessToken ? { Authorization: `Bearer ${this.accessToken}` } : {}) } }
       );
       return res.json();
     },
@@ -358,7 +370,7 @@ export class StackwireClient {
       upload: async (path: string, contentBase64: string, mimeType = 'application/octet-stream') => {
         const res = await fetch(`${this.cleanUrl}/v1/storage/buckets/${bucket}/upload`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-api-key': this.apiKey },
+          headers: { 'Content-Type': 'application/json', 'x-api-key': this.apiKey, ...(this.accessToken ? { Authorization: `Bearer ${this.accessToken}` } : {}) },
           body: JSON.stringify({ path, contentBase64, mimeType }),
         });
         const json = (await res.json()) as { object?: unknown; error?: string };
@@ -368,7 +380,7 @@ export class StackwireClient {
       createSignedUrl: async (path: string, expiresInSeconds = 3600) => {
         const res = await fetch(`${this.cleanUrl}/v1/storage/buckets/${bucket}/sign`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-api-key': this.apiKey },
+          headers: { 'Content-Type': 'application/json', 'x-api-key': this.apiKey, ...(this.accessToken ? { Authorization: `Bearer ${this.accessToken}` } : {}) },
           body: JSON.stringify({ path, expiresInSeconds }),
         });
         const json = (await res.json()) as { signedUrl?: string; token?: string; error?: string };

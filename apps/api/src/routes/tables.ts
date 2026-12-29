@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import type { DbClient } from '../db/client.js';
+import type { DbClient, DbConnection } from '../db/client.js';
 import { projectSchemaName, quoteIdent } from '../utils/identifiers.js';
 import { checkTableQuota } from '../utils/quotas.js';
 
@@ -44,13 +44,88 @@ const columnSchema = z.object({
 const createTableSchema = z.object({
   name: z.string().min(1).max(63),
   columns: z.array(columnSchema).min(1).max(100),
+  access: z.enum(['private', 'public']).default('private'),
 });
+const classifiedsColumns = createTableSchema.shape.columns.parse([
+  { name: 'title', type: 'text', nullable: false },
+  { name: 'description', type: 'text' },
+  { name: 'category', type: 'text', nullable: false },
+  { name: 'price', type: 'numeric' },
+  { name: 'photo_url', type: 'text' },
+  { name: 'user_id', type: 'uuid', nullable: false },
+]);
+const classifiedsTable = 'classified_listings';
+
+async function recordTable(tx: DbConnection, projectId: string, table: string,
+  columns: z.infer<typeof createTableSchema>['columns'], read: string, write: string) {
+  const tableId = randomUUID();
+  await tx.query(
+    `INSERT INTO _msb_tables (id, project_id, name, schema_def) VALUES ($1, $2, $3, $4::jsonb)`,
+    [tableId, projectId, table, JSON.stringify(columns)]
+  );
+  await tx.query(
+    `INSERT INTO _msb_policies (id, project_id, table_name, select_rule, insert_rule, update_rule, delete_rule, owner_column)
+     VALUES ($1, $2, $3, $4, $5, $5, $5, 'user_id')
+     ON CONFLICT (project_id, table_name) DO UPDATE SET
+       select_rule = $4, insert_rule = $5, update_rule = $5, delete_rule = $5, owner_column = 'user_id'`,
+    [randomUUID(), projectId, table, read, write]
+  );
+  return tableId;
+}
+
+function columnDefinition(column: z.infer<typeof columnSchema>, schemaIdent: string) {
+  const name = quoteIdent(column.name, 'column name');
+  const nullable = column.nullable ? '' : ' NOT NULL';
+  const unique = column.unique ? ' UNIQUE' : '';
+  const reference = column.references;
+  let foreignKey = '';
+  if (reference) {
+    const table = quoteIdent(reference.table, 'referenced table');
+    const field = quoteIdent(reference.column, 'referenced column');
+    foreignKey = ` REFERENCES ${schemaIdent}.${table}(${field}) ON DELETE ${reference.onDelete}`;
+  }
+  return `${name} ${COLUMN_TYPE_MAP[column.type]}${nullable}${unique}${foreignKey}`;
+}
 
 export function registerTableRoutes(
   app: FastifyInstance,
   db: DbClient,
   requireServiceKey: (req: any, rep: any) => Promise<unknown>
 ) {
+  app.post('/v1/templates/classifieds', { preHandler: requireServiceKey }, async (request, reply) => {
+    const project = request.project!;
+    const schema = quoteIdent(projectSchemaName(project.id), 'schema');
+    try {
+      const result = await db.transaction(async (tx) => {
+        await tx.query('SELECT id FROM _msb_projects WHERE id = $1 FOR UPDATE', [project.id]);
+        const installed = await tx.query('SELECT 1 FROM _msb_project_templates WHERE project_id = $1 AND template = $2',
+          [project.id, 'classifieds']);
+        if (installed.rows.length) return { reused: true };
+        const quota = await checkTableQuota(tx, project.id, project.plan_tier);
+        if (quota) return { quota };
+        const columns = classifiedsColumns.map((column) => columnDefinition(column, schema));
+        await tx.exec(`CREATE TABLE ${schema}.${classifiedsTable} (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          ${columns.join(', ')}, CHECK (price >= 0)
+        )`);
+        await tx.exec(`CREATE INDEX ON ${schema}.${classifiedsTable} (category, created_at DESC)`);
+        await recordTable(tx, project.id, classifiedsTable, classifiedsColumns, 'public', 'owner');
+        await tx.query('INSERT INTO _msb_project_templates (project_id, template) VALUES ($1, $2)',
+          [project.id, 'classifieds']);
+        return { reused: false };
+      });
+      if (result.quota) return reply.code(402).send({ error: result.quota });
+      return reply.code(result.reused ? 200 : 201).send({ table: classifiedsTable, reused: result.reused });
+    } catch (error: any) {
+      if (error?.code === '42P07' || error?.code === '23505') {
+        return reply.code(409).send({ error: `A table named ${classifiedsTable} already exists. Its data was preserved.` });
+      }
+      throw error;
+    }
+  });
+
   app.post(
     '/v1/tables',
     { preHandler: requireServiceKey },
@@ -76,22 +151,12 @@ export function registerTableRoutes(
 
         // Always include id, created_at, updated_at unless user explicitly defines them
         for (const col of parsed.data.columns) {
-          const colIdent = quoteIdent(col.name, 'column name');
           if (seenCols.has(col.name)) {
             return reply.code(400).send({ error: `Duplicate column "${col.name}"` });
           }
           seenCols.add(col.name);
 
-          const pgType = COLUMN_TYPE_MAP[col.type];
-          const nullSql = col.nullable ? '' : ' NOT NULL';
-          const uniqueSql = col.unique ? ' UNIQUE' : '';
-          let refSql = '';
-          if (col.references) {
-            const refTableIdent = quoteIdent(col.references.table, 'referenced table');
-            const refColIdent = quoteIdent(col.references.column, 'referenced column');
-            refSql = ` REFERENCES ${schemaIdent}.${refTableIdent}(${refColIdent}) ON DELETE ${col.references.onDelete}`;
-          }
-          colDefs.push(`${colIdent} ${pgType}${nullSql}${uniqueSql}${refSql}`);
+          colDefs.push(columnDefinition(col, schemaIdent));
         }
       } catch (err: any) {
         return reply.code(400).send({ error: err.message });
@@ -112,13 +177,12 @@ export function registerTableRoutes(
       const ddl = `CREATE TABLE ${schemaIdent}.${tableIdent} (\n  ${fullCols}\n);`;
 
       try {
-        await db.exec(ddl);
-        const tableId = randomUUID();
-        await db.query(
-          `INSERT INTO _msb_tables (id, project_id, name, schema_def)
-           VALUES ($1, $2, $3, $4::jsonb)`,
-          [tableId, projectId, parsed.data.name, JSON.stringify(parsed.data.columns)]
-        );
+        const tableId = await db.transaction(async (tx) => {
+          await tx.query('SELECT id FROM _msb_projects WHERE id = $1 FOR UPDATE', [projectId]);
+          await tx.exec(ddl);
+          const rule = parsed.data.access === 'private' ? 'service_only' : 'public';
+          return recordTable(tx, projectId, parsed.data.name, parsed.data.columns, rule, rule);
+        });
         return reply.code(201).send({
           table: {
             id: tableId,
@@ -130,10 +194,52 @@ export function registerTableRoutes(
         if (err?.code === '42P07' || err?.code === '23505') {
           return reply.code(409).send({ error: `Table "${parsed.data.name}" already exists` });
         }
+        if (['42P01', '42703', '42804', '42830'].includes(err?.code)) {
+          return reply.code(400).send({ error: err.message });
+        }
         throw err;
       }
     }
   );
+
+  app.patch('/v1/tables/:table/columns', { preHandler: requireServiceKey }, async (request, reply) => {
+    const parsed = createTableSchema.pick({ columns: true }).safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: 'Invalid columns' });
+
+    const { table } = request.params as { table: string };
+    const projectId = request.project!.id;
+    const schema = quoteIdent(projectSchemaName(projectId), 'schema');
+    let ddl: string;
+    try {
+      const name = quoteIdent(table, 'table name');
+      const additions = parsed.data.columns.map((column) => `ADD COLUMN ${columnDefinition(column, schema)}`);
+      ddl = `ALTER TABLE ${schema}.${name} ${additions.join(', ')}`;
+    } catch (error) {
+      return reply.code(400).send({ error: (error as Error).message });
+    }
+
+    try {
+      const updated = await db.transaction(async (tx) => {
+        const result = await tx.query<{ id: string }>(
+          `UPDATE _msb_tables SET schema_def = schema_def::jsonb || $3::jsonb
+           WHERE project_id = $1 AND name = $2 RETURNING id`,
+          [projectId, table, JSON.stringify(parsed.data.columns)]
+        );
+        if (!result.rows.length) return false;
+        await tx.exec(ddl);
+        return true;
+      });
+      if (!updated) return reply.code(404).send({ error: `Table "${table}" not found` });
+      return reply.send({ added: parsed.data.columns });
+    } catch (error: any) {
+      if (error?.code === '42701') return reply.code(409).send({ error: 'A column with that name already exists' });
+      if (error?.code === '23502') return reply.code(400).send({ error: 'Add the column as nullable before filling existing rows' });
+      if (['42P01', '42703', '42804', '42830'].includes(error?.code)) {
+        return reply.code(400).send({ error: error.message });
+      }
+      throw error;
+    }
+  });
 
   app.get(
     '/v1/tables',
@@ -175,21 +281,25 @@ export function registerTableRoutes(
       }
 
       const projectId = request.project!.id;
-      const quotaErr = await checkTableQuota(db, projectId, request.project!.plan_tier);
-      if (quotaErr) {
-        return reply.code(402).send({ error: quotaErr });
-      }
       const schemaIdent = quoteIdent(projectSchemaName(projectId), 'schema');
 
-      const existing = await db.query(
-        `DELETE FROM _msb_tables WHERE project_id = $1 AND name = $2 RETURNING id`,
-        [projectId, table]
-      );
-      if (existing.rows.length === 0) {
+      const deleted = await db.transaction(async (tx) => {
+        const existing = await tx.query(
+          `DELETE FROM _msb_tables WHERE project_id = $1 AND name = $2 RETURNING id`,
+          [projectId, table]
+        );
+        if (!existing.rows.length) return false;
+        await tx.exec(`DROP TABLE IF EXISTS ${schemaIdent}.${tableIdent}`);
+        if (table === classifiedsTable) {
+          await tx.query('DELETE FROM _msb_project_templates WHERE project_id = $1 AND template = $2', [projectId, 'classifieds']);
+        }
+        await tx.query(`DELETE FROM _msb_policies WHERE project_id = $1 AND table_name = $2`, [projectId, table]);
+        return true;
+      });
+      if (!deleted) {
         return reply.code(404).send({ error: `Table "${table}" not found` });
       }
 
-      await db.exec(`DROP TABLE IF EXISTS ${schemaIdent}.${tableIdent}`);
       return reply.send({ deleted: table });
     }
   );

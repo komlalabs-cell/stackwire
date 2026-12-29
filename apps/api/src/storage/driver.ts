@@ -3,16 +3,16 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import type { AppConfig } from '../config.js';
-import type { DbClient } from '../db/client.js';
+import type { DbConnection } from '../db/client.js';
 
 export interface StorageDriver {
   readonly kind: 's3' | 'pg' | 'local';
-  putObject(projectId: string, bucket: string, path: string, body: Buffer, mimeType: string): Promise<void>;
+  putObject(projectId: string, bucket: string, path: string, body: Buffer, mimeType: string, connection?: DbConnection): Promise<void>;
   getObject(projectId: string, bucket: string, path: string): Promise<Buffer>;
-  deleteObject(projectId: string, bucket: string, path: string): Promise<void>;
+  deleteObject(projectId: string, bucket: string, path: string, connection?: DbConnection): Promise<void>;
 }
 
-export function createStorageDriver(config: AppConfig, db?: DbClient): StorageDriver {
+export function createStorageDriver(config: AppConfig, db?: DbConnection): StorageDriver {
   if (config.s3Bucket && config.s3AccessKeyId && config.s3SecretAccessKey) {
     const bucketName = config.s3Bucket;
     const s3 = new S3Client({
@@ -65,8 +65,8 @@ export function createStorageDriver(config: AppConfig, db?: DbClient): StorageDr
   if (config.databaseUrl && db) {
     return {
       kind: 'pg',
-      async putObject(projectId, bucket, path, body) {
-        await db.query(
+      async putObject(projectId, bucket, path, body, _mimeType, connection = db) {
+        await connection.query(
           `INSERT INTO _msb_storage_blobs (id, project_id, bucket_name, object_path, data)
            VALUES ($1, $2, $3, $4, $5)
            ON CONFLICT (project_id, bucket_name, object_path)
@@ -83,8 +83,8 @@ export function createStorageDriver(config: AppConfig, db?: DbClient): StorageDr
         if (!res.rows[0]) throw new Error('Blob not found');
         return Buffer.from(res.rows[0].data);
       },
-      async deleteObject(projectId, bucket, path) {
-        await db.query(
+      async deleteObject(projectId, bucket, path, connection = db) {
+        await connection.query(
           `DELETE FROM _msb_storage_blobs
            WHERE project_id = $1 AND bucket_name = $2 AND object_path = $3`,
           [projectId, bucket, path]

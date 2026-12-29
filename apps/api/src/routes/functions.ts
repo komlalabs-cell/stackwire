@@ -19,7 +19,8 @@ export function registerFunctionRoutes(
   middleware: {
     requireProjectKey: (req: any, rep: any) => Promise<unknown>;
     requireServiceKey: (req: any, rep: any) => Promise<unknown>;
-  }
+  },
+  trustedExecution: boolean
 ) {
   app.post(
     '/v1/functions',
@@ -84,6 +85,7 @@ export function registerFunctionRoutes(
     '/v1/functions/:slug/invoke',
     { preHandler: middleware.requireProjectKey },
     async (request, reply) => {
+      if (!trustedExecution) return reply.code(503).send({ error: 'Project function execution is disabled on this deployment' });
       const { slug } = request.params as { slug: string };
       try {
         assertValidIdentifier(slug.replace(/-/g, '_'), 'function slug');
@@ -108,13 +110,10 @@ export function registerFunctionRoutes(
         user: request.authUser ?? null,
         keyRole: request.keyRole,
         sql: async (query: string, params: unknown[] = []) => {
-          await db.exec(`SET search_path TO ${schemaIdent}, public`);
-          try {
-            const r = await db.query(query, params);
-            return r.rows;
-          } finally {
-            await db.exec(`SET search_path TO public`).catch(() => {});
-          }
+          return db.transaction(async (tx) => {
+            await tx.exec(`SET LOCAL search_path TO ${schemaIdent}, public`);
+            return (await tx.query(query, params)).rows;
+          });
         },
         JSON,
         Math,

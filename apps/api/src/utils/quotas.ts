@@ -1,4 +1,4 @@
-import type { DbClient } from '../db/client.js';
+import type { DbClient, DbConnection } from '../db/client.js';
 
 export const TIER_QUOTAS = {
   free: {
@@ -18,7 +18,7 @@ export const TIER_QUOTAS = {
   },
 } as const;
 
-export async function checkTableQuota(db: DbClient, projectId: string, planTier = 'free') {
+export async function checkTableQuota(db: DbConnection, projectId: string, planTier = 'free') {
   const tier = (planTier as keyof typeof TIER_QUOTAS) in TIER_QUOTAS ? (planTier as keyof typeof TIER_QUOTAS) : 'free';
   const res = await db.query<{ c: number }>(
     `SELECT COUNT(*)::int AS c FROM _msb_tables WHERE project_id = $1`,
@@ -52,7 +52,7 @@ export async function checkStorageQuota(
 ) {
   const tier = (planTier as keyof typeof TIER_QUOTAS) in TIER_QUOTAS ? (planTier as keyof typeof TIER_QUOTAS) : 'free';
   const res = await db.query<{ bytes: number }>(
-    `SELECT COALESCE(SUM(size_bytes), 0)::int AS bytes FROM _msb_objects WHERE project_id = $1`,
+    `SELECT COALESCE(SUM(size_bytes), 0)::double precision AS bytes FROM _msb_objects WHERE project_id = $1`,
     [projectId]
   );
   const used = res.rows[0]?.bytes ?? 0;

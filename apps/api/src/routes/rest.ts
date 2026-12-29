@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { DbClient } from '../db/client.js';
 import { projectSchemaName, quoteIdent } from '../utils/identifiers.js';
-import { getTablePolicy, type AccessRule } from './policies.js';
+import { getTablePolicy, type AccessRule, type TablePolicy } from './policies.js';
 import type { RealtimeHub } from './realtime.js';
 
 const RESERVED_QUERY_PARAMS = new Set([
@@ -150,6 +150,13 @@ function checkRuleAccess(
   return true;
 }
 
+function readableRows(rows: Record<string, unknown>[], policy: TablePolicy, request: FastifyRequest) {
+  if (request.keyRole === 'service' || policy.selectRule === 'public') return rows;
+  if (policy.selectRule === 'service_only' || !request.authUser) return [];
+  if (policy.selectRule === 'authenticated') return rows;
+  return rows.filter((row) => row[policy.ownerColumn] === request.authUser!.id);
+}
+
 export function registerRestRoutes(
   app: FastifyInstance,
   db: DbClient,
@@ -211,7 +218,7 @@ export function registerRestRoutes(
         try {
           const colIdent = quoteIdent(col, 'order column');
           const direction = dir.toLowerCase() === 'desc' ? 'DESC' : 'ASC';
-          orderSql = `ORDER BY ${colIdent} ${direction}`;
+          orderSql = `ORDER BY ${colIdent} ${direction}${col === 'id' ? '' : ', "id" ASC'}`;
         } catch (err: any) {
           return reply.code(400).send({ error: err.message });
         }
@@ -255,7 +262,9 @@ export function registerRestRoutes(
           if (!metaRes.rows[0]) continue;
 
           const childPolicy = await getTablePolicy(db, projectId, child);
-          if (request.keyRole !== 'service' && childPolicy.selectRule === 'service_only') continue;
+          const restrictChild = request.keyRole !== 'service';
+          if (restrictChild && childPolicy.selectRule !== 'public' &&
+              (childPolicy.selectRule === 'service_only' || !request.authUser)) continue;
 
           const fkCol = metaRes.rows[0].schema_def.find(
             (c) => c.references?.table === table
@@ -265,9 +274,15 @@ export function registerRestRoutes(
           const joinColIdent = quoteIdent(joinCol, 'join column');
 
           const placeholders = parentIds.map((_, i) => `$${i + 1}`).join(', ');
+          const params = [...parentIds];
+          let ownerCondition = '';
+          if (restrictChild && childPolicy.selectRule === 'owner' && request.authUser) {
+            params.push(request.authUser.id);
+            ownerCondition = ` AND ${quoteIdent(childPolicy.ownerColumn, 'owner column')} = $${params.length}`;
+          }
           const childRowsRes = await db.query<Record<string, unknown>>(
-            `SELECT * FROM ${schemaIdent}.${childIdent} WHERE ${joinColIdent} IN (${placeholders})`,
-            parentIds
+            `SELECT * FROM ${schemaIdent}.${childIdent} WHERE ${joinColIdent} IN (${placeholders})${ownerCondition}`,
+            params
           );
 
           const grouped = new Map<unknown, Record<string, unknown>[]>();
@@ -349,19 +364,27 @@ export function registerRestRoutes(
       }
 
       let conflictSql = '';
+      let conflictOwner: string | undefined;
       if (typeof query.on_conflict === 'string' && query.on_conflict.trim() !== '') {
         try {
-          const conflictCols = query.on_conflict
-            .split(',')
-            .map((c) => quoteIdent(c.trim(), 'conflict column'));
+          const conflictNames = query.on_conflict.split(',').map((column) => column.trim());
+          const conflictCols = conflictNames.map((column) => quoteIdent(column, 'conflict column'));
           const updateCols = columns
-            .filter((c) => !query.on_conflict!.toString().split(',').map((x) => x.trim()).includes(c))
-            .map((c) => {
-              const ci = quoteIdent(c, 'column name');
-              return `${ci} = EXCLUDED.${ci}`;
-            });
+            .filter((column) => !conflictNames.includes(column));
           if (updateCols.length > 0) {
-            conflictSql = ` ON CONFLICT (${conflictCols.join(', ')}) DO UPDATE SET ${updateCols.join(', ')}`;
+            if (!checkRuleAccess(policy.updateRule, request, reply)) return;
+            if (request.keyRole !== 'service' && policy.updateRule === 'owner') {
+              conflictOwner = request.authUser!.id;
+              const ownerIndex = updateCols.indexOf(policy.ownerColumn);
+              if (ownerIndex >= 0) updateCols.splice(ownerIndex, 1);
+            }
+          }
+          if (updateCols.length > 0) {
+            const assignments = updateCols.map((column) => {
+              const ident = quoteIdent(column, 'column name');
+              return `${ident} = EXCLUDED.${ident}`;
+            });
+            conflictSql = ` ON CONFLICT (${conflictCols.join(', ')}) DO UPDATE SET ${assignments.join(', ')}`;
           } else {
             conflictSql = ` ON CONFLICT (${conflictCols.join(', ')}) DO NOTHING`;
           }
@@ -379,6 +402,10 @@ export function registerRestRoutes(
         });
         return `(${placeholders.join(', ')})`;
       });
+      if (conflictOwner && conflictSql.includes('DO UPDATE')) {
+        params.push(conflictOwner);
+        conflictSql += ` WHERE ${tableIdent}.${quoteIdent(policy.ownerColumn, 'owner column')} = $${params.length}`;
+      }
 
       const schemaIdent = quoteIdent(projectSchemaName(projectId), 'schema');
       const sql = `INSERT INTO ${schemaIdent}.${tableIdent} (${colIdents.join(', ')}) VALUES ${valueTuples.join(', ')}${conflictSql} RETURNING *`;
@@ -390,8 +417,8 @@ export function registerRestRoutes(
           table,
           event: 'INSERT',
           data: res.rows,
-        });
-        return reply.code(201).send({ data: res.rows });
+        }, policy.selectRule !== 'public');
+        return reply.code(201).send({ data: readableRows(res.rows, policy, request) });
       } catch (err: any) {
         if (err?.code === '42703') {
           return reply.code(400).send({ error: `Unknown column in insert payload: ${err.message}` });
@@ -438,6 +465,9 @@ export function registerRestRoutes(
       }
 
       const updateCols = Object.keys(body);
+      if (request.keyRole !== 'service' && policy.updateRule === 'owner' && updateCols.includes(policy.ownerColumn)) {
+        return reply.code(403).send({ error: 'Only the service key can change row ownership' });
+      }
       const setClauses: string[] = [];
       const params: unknown[] = [];
       let idx = 1;
@@ -476,8 +506,8 @@ export function registerRestRoutes(
         table,
         event: 'UPDATE',
         data: res.rows,
-      });
-      return reply.send({ data: res.rows });
+      }, policy.selectRule !== 'public');
+      return reply.send({ data: readableRows(res.rows, policy, request) });
     }
   );
 
@@ -527,8 +557,8 @@ export function registerRestRoutes(
         table,
         event: 'DELETE',
         data: res.rows,
-      });
-      return reply.send({ data: res.rows });
+      }, policy.selectRule !== 'public');
+      return reply.send({ data: readableRows(res.rows, policy, request) });
     }
   );
 }

@@ -4,7 +4,11 @@ import type { DbClient } from '../db/client.js';
 export const APP_VERSION = '0.3.2';
 
 export function registerHealthRoutes(app: FastifyInstance, db: DbClient) {
-  app.get('/', async (_request, reply) => {
+  app.get('/', async (request, reply) => {
+    const accept = String(request.headers.accept ?? '');
+    if (accept.includes('text/html')) {
+      return reply.redirect('https://stackwire-web.vercel.app');
+    }
     return reply.send({
       status: 'ok',
       service: 'stackwire-api',

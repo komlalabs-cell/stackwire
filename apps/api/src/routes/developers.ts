@@ -5,6 +5,7 @@ import type { AppConfig } from '../config.js';
 import type { DbClient } from '../db/client.js';
 import type { ProjectRecord } from '../types.js';
 import { generateApiKey, hashPassword, signToken, verifyPassword, verifyToken } from '../utils/crypto.js';
+import { sendResendEmail } from '../utils/email.js';
 import { projectSchemaName, quoteIdent } from '../utils/identifiers.js';
 import { saveProjectBackupSnapshot } from './backups.js';
 import { applyBlueprintToProject, BLUEPRINTS } from '../utils/blueprints.js';
@@ -15,14 +16,26 @@ interface DevRow {
   password_hash: string;
   full_name: string;
   plan_tier: 'free' | 'pro' | 'custom';
+  email_verified?: boolean;
+  verification_token?: string;
+  reset_token?: string;
+  reset_token_expires?: string | null;
   created_at: string;
 }
 
 const signupSchema = z.object({
   email: z.string().email(),
   password: z.string().min(6).max(128),
-  fullName: z.string().min(2).max(80).optional().default(''),
+  fullName: z.string().max(80).optional().default(''),
 });
+
+function isUnlimitedDemoEmail(email: string): boolean {
+  const configured = (process.env.UNLIMITED_DEMO_EMAILS ?? 'avitsolutionstech@gmail.com')
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+  return configured.includes(email.toLowerCase().trim());
+}
 
 const loginSchema = z.object({
   email: z.string().email(),
@@ -114,6 +127,7 @@ export function registerDeveloperRoutes(
       email: dev.email,
       fullName: dev.full_name,
       planTier: dev.plan_tier,
+      emailVerified: Boolean(dev.email_verified),
       limits: PLAN_LIMITS[dev.plan_tier] ?? PLAN_LIMITS.free,
       createdAt: dev.created_at,
     };
@@ -126,21 +140,137 @@ export function registerDeveloperRoutes(
     }
     const id = randomUUID();
     const email = parsed.data.email.toLowerCase().trim();
+    const initialTier: 'free' | 'custom' = isUnlimitedDemoEmail(email) ? 'custom' : 'free';
+    const verificationToken = randomBytes(20).toString('hex');
+    const origin = String(request.headers.origin ?? process.env.WEB_APP_URL ?? 'https://web-topaz-one-56paatjo65.vercel.app').replace(/\/$/, '');
+    const verifyLink = `${origin}/dashboard?verifyToken=${encodeURIComponent(verificationToken)}`;
+
     try {
       const res = await db.query<DevRow>(
-        `INSERT INTO _msb_developers (id, email, password_hash, full_name, plan_tier)
-         VALUES ($1, $2, $3, $4, 'free')
+        `INSERT INTO _msb_developers (id, email, password_hash, full_name, plan_tier, email_verified, verification_token)
+         VALUES ($1, $2, $3, $4, $5, FALSE, $6)
          RETURNING *`,
-        [id, email, hashPassword(parsed.data.password), parsed.data.fullName]
+        [id, email, hashPassword(parsed.data.password), parsed.data.fullName.trim(), initialTier, verificationToken]
       );
       const dev = res.rows[0];
-      return reply.code(201).send({ developer: sanitizeDev(dev), token: signDevToken(dev) });
+      const mail = await sendResendEmail(config.resendApiKey, {
+        to: email,
+        subject: 'Confirm your Stackwire Studio email',
+        text: `Welcome to Stackwire Studio!\n\nClick the link below to verify your email address:\n${verifyLink}\n\nOr paste this verification token in Studio:\n${verificationToken}`,
+      });
+      return reply.code(201).send({
+        developer: sanitizeDev(dev),
+        token: signDevToken(dev),
+        verificationEmailSent: mail.sent,
+        ...(!config.resendApiKey ? { verificationToken } : {}),
+      });
     } catch (err: any) {
       if (err?.code === '23505') {
         return reply.code(409).send({ error: 'Developer account already exists' });
       }
       throw err;
     }
+  });
+
+  app.post('/v1/dev/verify-email', async (request, reply) => {
+    const { token = '' } = (request.body ?? {}) as { token?: string };
+    if (!token.trim()) {
+      return reply.code(400).send({ error: 'Verification token is required' });
+    }
+    const res = await db.query<DevRow>(
+      `UPDATE _msb_developers
+       SET email_verified = TRUE, verification_token = ''
+       WHERE verification_token = $1
+       RETURNING *`,
+      [token.trim()]
+    );
+    if (!res.rows[0]) {
+      return reply.code(400).send({ error: 'Invalid or already used verification token' });
+    }
+    const upgraded = isUnlimitedDemoEmail(res.rows[0].email) && res.rows[0].plan_tier !== 'custom'
+      ? (await db.query<DevRow>(`UPDATE _msb_developers SET plan_tier = 'custom' WHERE id = $1 RETURNING *`, [res.rows[0].id])).rows[0]
+      : res.rows[0];
+    return reply.send({ verified: true, developer: sanitizeDev(upgraded) });
+  });
+
+  app.post('/v1/dev/resend-verification', async (request, reply) => {
+    const dev = await requireDevJwt(request, reply);
+    if (!dev) return;
+    if (dev.email_verified) {
+      return reply.send({ alreadyVerified: true });
+    }
+    const verificationToken = randomBytes(20).toString('hex');
+    await db.query(`UPDATE _msb_developers SET verification_token = $1 WHERE id = $2`, [
+      verificationToken,
+      dev.id,
+    ]);
+    const origin = String(request.headers.origin ?? process.env.WEB_APP_URL ?? 'https://web-topaz-one-56paatjo65.vercel.app').replace(/\/$/, '');
+    const verifyLink = `${origin}/dashboard?verifyToken=${encodeURIComponent(verificationToken)}`;
+    const mail = await sendResendEmail(config.resendApiKey, {
+      to: dev.email,
+      subject: 'Confirm your Stackwire Studio email',
+      text: `Click the link below to verify your email address:\n${verifyLink}\n\nOr paste this verification token in Studio:\n${verificationToken}`,
+    });
+    return reply.send({
+      sent: mail.sent,
+      ...(!config.resendApiKey ? { verificationToken } : {}),
+    });
+  });
+
+  app.post('/v1/dev/request-reset', async (request, reply) => {
+    const { email = '' } = (request.body ?? {}) as { email?: string };
+    const cleanEmail = email.toLowerCase().trim();
+    if (!cleanEmail) {
+      return reply.code(400).send({ error: 'Email is required' });
+    }
+    const res = await db.query<DevRow>(`SELECT * FROM _msb_developers WHERE email = $1 LIMIT 1`, [cleanEmail]);
+    if (!res.rows[0]) {
+      return reply.send({ sent: true });
+    }
+    const resetToken = randomBytes(16).toString('hex');
+    const expires = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+    await db.query(
+      `UPDATE _msb_developers SET reset_token = $1, reset_token_expires = $2 WHERE id = $3`,
+      [resetToken, expires, res.rows[0].id]
+    );
+    const mail = await sendResendEmail(config.resendApiKey, {
+      to: cleanEmail,
+      subject: 'Reset your Stackwire Studio password',
+      text: `Your Stackwire password reset token (valid for 1 hour):\n${resetToken}`,
+    });
+    return reply.send({
+      sent: true,
+      emailDelivered: mail.sent,
+      ...(!config.resendApiKey ? { resetToken } : {}),
+    });
+  });
+
+  app.post('/v1/dev/reset-password', async (request, reply) => {
+    const parsed = z
+      .object({
+        token: z.string().min(6),
+        newPassword: z.string().min(6).max(128),
+      })
+      .safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'Valid token and password (min 6 chars) are required' });
+    }
+    const res = await db.query<DevRow>(
+      `SELECT * FROM _msb_developers
+       WHERE reset_token = $1 AND reset_token_expires > NOW()
+       LIMIT 1`,
+      [parsed.data.token.trim()]
+    );
+    if (!res.rows[0]) {
+      return reply.code(400).send({ error: 'Invalid or expired reset token' });
+    }
+    await db.query(
+      `UPDATE _msb_developers
+       SET password_hash = $1, reset_token = '', reset_token_expires = NULL
+       WHERE id = $2`,
+      [hashPassword(parsed.data.newPassword), res.rows[0].id]
+    );
+    return reply.send({ reset: true });
   });
 
   app.post('/v1/dev/login', async (request, reply) => {

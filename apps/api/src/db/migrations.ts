@@ -230,6 +230,11 @@ ALTER TABLE _msb_projects ADD COLUMN IF NOT EXISTS developer_id UUID REFERENCES 
 
 ALTER TABLE _msb_users ADD COLUMN IF NOT EXISTS active_session_id TEXT NOT NULL DEFAULT '';
 
+ALTER TABLE _msb_developers ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE _msb_developers ADD COLUMN IF NOT EXISTS verification_token TEXT NOT NULL DEFAULT '';
+ALTER TABLE _msb_developers ADD COLUMN IF NOT EXISTS reset_token TEXT NOT NULL DEFAULT '';
+ALTER TABLE _msb_developers ADD COLUMN IF NOT EXISTS reset_token_expires TIMESTAMPTZ;
+
 ALTER TABLE _msb_site_settings ADD COLUMN IF NOT EXISTS google_client_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE _msb_site_settings ADD COLUMN IF NOT EXISTS google_client_secret TEXT NOT NULL DEFAULT '';
 ALTER TABLE _msb_site_settings ADD COLUMN IF NOT EXISTS footer_text TEXT NOT NULL DEFAULT 'All rights reserved.';

@@ -67,6 +67,7 @@ interface Developer {
   email: string;
   fullName: string;
   planTier: 'free' | 'pro' | 'custom';
+  emailVerified?: boolean;
   limits: {
     priceMonthlyUsd: number;
     maxDbMb: number;
@@ -149,11 +150,14 @@ export default function DeveloperDashboardPage() {
 
   const [token, setToken] = useState('');
   const [dev, setDev] = useState<Developer | null>(null);
-  const [authMode, setAuthMode] = useState<'login' | 'signup'>('signup');
+  const [authMode, setAuthMode] = useState<'login' | 'signup' | 'reset'>('signup');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [fullName, setFullName] = useState('');
+  const [resetToken, setResetToken] = useState('');
+  const [resetNewPassword, setResetNewPassword] = useState('');
   const [authError, setAuthError] = useState('');
+  const [authNotice, setAuthNotice] = useState('');
   const [googleOAuthEnabled, setGoogleOAuthEnabled] = useState(false);
 
   const [tab, setTab] = useState<DashTab>('overview');
@@ -295,6 +299,20 @@ export default function DeveloperDashboardPage() {
     }
 
     const params = new URLSearchParams(window.location.search);
+    const verifyTok = params.get('verifyToken');
+    if (verifyTok) {
+      apiFetch<{ verified?: boolean; developer?: Developer }>('/v1/dev/verify-email', {
+        method: 'POST',
+        body: JSON.stringify({ token: verifyTok }),
+      })
+        .then((res) => {
+          if (res.developer) setDev(res.developer);
+          setAuthNotice('Email confirmed! Your account is now verified.');
+          flashStatus('Email verified!');
+        })
+        .catch((err) => setAuthError(err?.message ?? 'Invalid verification link'))
+        .finally(() => window.history.replaceState({}, '', '/dashboard'));
+    }
     const oauthToken = params.get('devToken');
     if (oauthToken) {
       window.localStorage.setItem('msb_dev_token', oauthToken);
@@ -798,36 +816,129 @@ export default function DeveloperDashboardPage() {
             </div>
           )}
 
-          <form onSubmit={handleAuth} className="space-y-3">
-            {authMode === 'signup' && (
+          {authNotice && (
+            <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-500">
+              {authNotice}
+            </div>
+          )}
+
+          {authMode === 'reset' ? (
+            <div className="space-y-3">
+              <div className="flex gap-2">
+                <input
+                  type="email"
+                  required
+                  placeholder="Account email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  className={`flex-1 rounded-lg border px-3 py-2 text-sm ${t.input}`}
+                />
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setAuthError('');
+                    setAuthNotice('');
+                    try {
+                      const res = await apiFetch<{ emailDelivered?: boolean; resetToken?: string }>(
+                        '/v1/dev/request-reset',
+                        { method: 'POST', body: JSON.stringify({ email }) }
+                      );
+                      if (res.resetToken) {
+                        setResetToken(res.resetToken);
+                        setAuthNotice('Reset token generated (email delivery key not set yet).');
+                      } else {
+                        setAuthNotice('If that email exists, a reset token has been sent.');
+                      }
+                    } catch (err: any) {
+                      setAuthError(err?.message ?? 'Could not request reset');
+                    }
+                  }}
+                  className="shrink-0 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs font-semibold text-emerald-500"
+                >
+                  Send Code
+                </button>
+              </div>
               <input
-                placeholder="Full name"
-                value={fullName}
-                onChange={(e) => setFullName(e.target.value)}
+                placeholder="Reset token"
+                value={resetToken}
+                onChange={(e) => setResetToken(e.target.value)}
+                className={`w-full rounded-lg border px-3 py-2 text-xs font-mono ${t.input}`}
+              />
+              <input
+                type="password"
+                minLength={6}
+                placeholder="New password (min 6 chars)"
+                value={resetNewPassword}
+                onChange={(e) => setResetNewPassword(e.target.value)}
                 className={`w-full rounded-lg border px-3 py-2 text-sm ${t.input}`}
               />
-            )}
-            <input
-              type="email"
-              required
-              placeholder="Developer email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              className={`w-full rounded-lg border px-3 py-2 text-sm ${t.input}`}
-            />
-            <input
-              type="password"
-              required
-              minLength={6}
-              placeholder="Password (min 6 chars)"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              className={`w-full rounded-lg border px-3 py-2 text-sm ${t.input}`}
-            />
-            <button className="w-full rounded-lg bg-emerald-500 py-2.5 text-sm font-bold text-zinc-950 transition hover:bg-emerald-400">
-              {authMode === 'signup' ? 'Start Free — 3 Projects (14d Window)' : 'Open Studio'}
-            </button>
-          </form>
+              <button
+                type="button"
+                onClick={async () => {
+                  setAuthError('');
+                  try {
+                    await apiFetch('/v1/dev/reset-password', {
+                      method: 'POST',
+                      body: JSON.stringify({ token: resetToken, newPassword: resetNewPassword }),
+                    });
+                    setAuthNotice('Password reset! You can sign in now.');
+                    setAuthMode('login');
+                    setPassword('');
+                  } catch (err: any) {
+                    setAuthError(err?.message ?? 'Reset failed');
+                  }
+                }}
+                className="w-full rounded-lg bg-emerald-500 py-2.5 text-sm font-bold text-zinc-950"
+              >
+                Save New Password
+              </button>
+              <button
+                type="button"
+                onClick={() => setAuthMode('login')}
+                className={`block w-full text-center text-xs hover:underline ${t.muted}`}
+              >
+                Back to Sign In
+              </button>
+            </div>
+          ) : (
+            <>
+              <form onSubmit={handleAuth} className="space-y-3">
+                <input
+                  type="email"
+                  required
+                  placeholder="Email address"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  className={`w-full rounded-lg border px-3 py-2 text-sm ${t.input}`}
+                />
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  placeholder="Password (min 6 chars)"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className={`w-full rounded-lg border px-3 py-2 text-sm ${t.input}`}
+                />
+                <button className="w-full rounded-lg bg-emerald-500 py-2.5 text-sm font-bold text-zinc-950 transition hover:bg-emerald-400">
+                  {authMode === 'signup' ? 'Create Free Account' : 'Sign In'}
+                </button>
+              </form>
+              {authMode === 'login' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthError('');
+                    setAuthNotice('');
+                    setAuthMode('reset');
+                  }}
+                  className={`block w-full text-right text-xs hover:underline ${t.muted}`}
+                >
+                  Forgot password?
+                </button>
+              )}
+            </>
+          )}
 
           {googleOAuthEnabled ? (
             <>
@@ -1081,6 +1192,40 @@ export default function DeveloperDashboardPage() {
             </Link>
           </div>
         </header>
+
+        {dev.emailVerified === false && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-5 py-2 text-xs text-amber-500">
+            <span>
+              Please confirm your email address (<strong>{dev.email}</strong>).
+            </span>
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  const res = await devFetch<{ sent?: boolean; verificationToken?: string }>(
+                    '/v1/dev/resend-verification',
+                    { method: 'POST' }
+                  );
+                  if (res.sent) {
+                    flashStatus('Confirmation email sent!');
+                  } else if (res.verificationToken) {
+                    await apiFetch('/v1/dev/verify-email', {
+                      method: 'POST',
+                      body: JSON.stringify({ token: res.verificationToken }),
+                    });
+                    setDev((prev) => (prev ? { ...prev, emailVerified: true } : prev));
+                    flashStatus('Email verified (instant dev mode)');
+                  }
+                } catch (err: any) {
+                  flashStatus(err?.message ?? 'Could not send confirmation email');
+                }
+              }}
+              className="rounded border border-amber-500/40 bg-amber-500/20 px-2.5 py-1 font-semibold hover:bg-amber-500/30"
+            >
+              Verify / Resend Email
+            </button>
+          </div>
+        )}
 
         {/* Main Content Area */}
         <main className="flex-1 overflow-y-auto">

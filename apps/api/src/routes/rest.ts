@@ -499,6 +499,17 @@ export function registerRestRoutes(
       }
 
       const schemaIdent = quoteIdent(projectSchemaName(projectId), 'schema');
+      if (!updateCols.includes('updated_at')) {
+        const hasUpdatedAt = await db.query(
+          `SELECT 1 FROM information_schema.columns
+           WHERE table_schema = $1 AND table_name = $2 AND column_name = 'updated_at'
+           LIMIT 1`,
+          [projectSchemaName(projectId), table]
+        );
+        if (hasUpdatedAt.rows.length > 0) {
+          setClauses.push(`"updated_at" = NOW()`);
+        }
+      }
       const sql = `UPDATE ${schemaIdent}.${tableIdent} SET ${setClauses.join(', ')} ${where.sql} RETURNING *`;
       const res = await db.query(sql, [...params, ...where.params]);
       hub?.broadcast(projectId, `table:${table}`, {

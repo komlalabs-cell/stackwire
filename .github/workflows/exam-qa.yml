@@ -28,6 +28,23 @@ jobs:
         with:
           node-version: '22'
       - run: npm install --workspace=apps/api --workspace=packages/sdk --ignore-scripts --no-audit --no-fund
-      - run: npm run build:api && npm run build:sdk
-      - name: Two API instances with PostgreSQL
-        run: NODE_ENV=test node scripts/exam-1000.mjs
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: f66aae1d853f92cbc4aa9d81d8518ce2480c240e
+          path: control
+      - run: npm run build:sdk
+      - name: Control on same runner
+        run: |
+          mv apps/api/src candidate-src
+          mv control/apps/api/src apps/api/src
+          npm run build:api
+          NODE_ENV=test node scripts/exam-1000.mjs
+          mv apps/api/src control/apps/api/src
+          mv candidate-src apps/api/src
+          mv apps/api/dist control-dist
+      - name: Candidate on same runner with fresh database
+        run: |
+          node --input-type=module -e "import pg from 'pg'; const db=new pg.Client('postgres://postgres@127.0.0.1:5432/postgres'); await db.connect(); await db.query('CREATE DATABASE sw_candidate'); await db.end()"
+          npm run build:api
+          CANDIDATE=1 NODE_ENV=test node scripts/exam-1000.mjs

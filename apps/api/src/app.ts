@@ -1,3 +1,4 @@
+import {coalesce} from './utils/coalesce.js';
 import { registerExamRoutes } from './routes/exams.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
@@ -95,6 +96,9 @@ export async function buildApp(options: BuildAppOptions) {
   });
 
   // Accept opaque client buckets only from a project server that proves service-key possession.
+  const relayProject=coalesce(async (projectKey:string)=>
+    (await db.query<{id:string;service_key:string}>(
+      'SELECT id,service_key FROM _msb_projects WHERE anon_key=$1 OR service_key=$1 LIMIT 1',[projectKey])).rows[0]);
   const relayClients = new WeakMap<object,string>();
   app.addHook('onRequest', async (request, reply) => {
     const relay = request.headers['x-sw-client'];
@@ -102,8 +106,7 @@ export async function buildApp(options: BuildAppOptions) {
     if (typeof relay==='string' && typeof projectKey==='string' && /^[a-f0-9]{64}\.\d{13}\.[a-f0-9]{64}$/.test(relay)) {
       const [client, timestamp, mac] = relay.split('.');
       if (Math.abs(Date.now()-Number(timestamp)) < 60000) {
-        const project = (await db.query<{id:string;service_key:string}>(
-          'SELECT id,service_key FROM _msb_projects WHERE anon_key=$1 OR service_key=$1 LIMIT 1',[projectKey])).rows[0];
+        const project = await relayProject(projectKey);
         if (project) {
           const expected = createHmac('sha256',project.service_key).update('sw-client:'+client+'.'+timestamp).digest();
           if (timingSafeEqual(expected,Buffer.from(mac,'hex'))) relayClients.set(request,project.id+':'+client);

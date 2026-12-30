@@ -10,7 +10,7 @@ import {applyBlueprintToProject} from '../apps/api/dist/utils/blueprints.js';
 import {saveProjectBackupSnapshot,restoreSnapshotIntoProject} from '../apps/api/dist/routes/backups.js';
 assert(process.env.NODE_ENV==='test' && process.env.GITHUB_ACTIONS==='true' && !process.env.DATABASE_URL && !process.env.VERCEL);
 const adminSecret=randomUUID(), password=randomUUID(), exam=randomUUID();
-const config=loadConfig({adminSecret,jwtSecret:randomUUID(),databaseUrl:'postgres://postgres@127.0.0.1:5432/sw_rehearsal'});
+const config=loadConfig({adminSecret,jwtSecret:randomUUID(),databaseUrl:process.env.CANDIDATE==='1'?'postgres://postgres@127.0.0.1:5432/sw_candidate':'postgres://postgres@127.0.0.1:5432/sw_rehearsal'});
 const servers=[], stats={}, started=performance.now();
 try {
   for(let i=0;i<2;i++){

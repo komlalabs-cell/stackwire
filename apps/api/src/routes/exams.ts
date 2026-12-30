@@ -27,32 +27,50 @@ export function registerExamRoutes(app:FastifyInstance, db:DbClient, authenticat
       const table = quoteIdent(projectSchemaName(req.project!.id))+'.sw_exam_attempts';
       const ids = [id.data, req.authUser!.id];
       try {
-        const result = await db.transaction(async tx => {
-          const current = (await tx.query<any>(
-            `SELECT ${fields}, answer_key,clock_timestamp() AS server_time
-             FROM ${table} WHERE id=$1 AND user_id=$2 FOR UPDATE`,ids)).rows[0];
-          if (!current) return {status:404,value:{error:'Attempt unavailable'}};
-          const {answer_key,...safe} = current;
-          const keys = key.safeParse(answer_key);
-          if (!keys.success) return {status:409,value:{error:'Invalid exam configuration'}};
-          if (!body) return {status:200,value:{...safe,questionCount:keys.data.length}};
+        // Lock, check the window after lock acquisition, grade and persist in one round trip.
+        // Recheck the revision under the lock so two submissions cannot both win.
+        if (body) {
           const {answers,revision,submit} = body.data;
-          if (safe.receipt) {
-            if (submit && JSON.stringify(answers)===JSON.stringify(safe.answers))
-              return {status:200,value:{...safe,replayed:true}};
-            return {status:409,value:{error:'Already submitted'}};
-          }
-          if (revision !== safe.revision) return {status:409,value:{error:'Reload the latest answer sheet'}};
-          if (answers.length !== keys.data.length) return {status:400,value:{error:'Wrong answer count'}};
-          const score = submit ? keys.data.filter((v,i)=>v===answers[i]).length : null;
-          const saved = await tx.query(
-            `UPDATE ${table} SET answers=$3::jsonb,revision=revision+1,updated_at=clock_timestamp(),
-              score=$4, receipt=$5,submitted_at=CASE WHEN $5::uuid IS NULL THEN NULL ELSE clock_timestamp() END
-              WHERE id=$1 AND user_id=$2 AND opens_at<=clock_timestamp() AND deadline>clock_timestamp()
-              RETURNING ${fields}`,[...ids,JSON.stringify(answers),score,submit?randomUUID():null]);
-          return saved.rows[0] ? {status:200,value:saved.rows[0]} : {status:409,value:{error:'Outside the exam window'}};
-        });
-        return reply.code(result.status).send(result.value);
+          const saved = await db.query(
+            `WITH locked AS MATERIALIZED (
+               SELECT id,answer_key FROM ${table}
+               WHERE id=$1 AND user_id=$2 AND revision=$4 AND receipt IS NULL FOR UPDATE
+             )
+             UPDATE ${table} AS attempt SET answers=$3::jsonb, revision=revision+1,
+               updated_at=clock_timestamp(), receipt=$5::uuid,
+               submitted_at=CASE WHEN $5::uuid IS NOT NULL THEN clock_timestamp() END,
+               score=CASE WHEN $5::uuid IS NOT NULL THEN
+                 (SELECT count(*)::int FROM jsonb_array_elements(locked.answer_key)
+                   WITH ORDINALITY AS k(choice,pos) WHERE k.choice=($3::jsonb -> (pos::int-1))) END
+             FROM locked WHERE attempt.id=locked.id AND attempt.user_id=$2
+               AND attempt.revision=$4 AND attempt.receipt IS NULL
+               AND opens_at<=clock_timestamp() AND deadline>clock_timestamp()
+               AND CASE WHEN jsonb_typeof(locked.answer_key)='array' THEN
+                  jsonb_array_length(locked.answer_key)=jsonb_array_length($3::jsonb)
+                  AND locked.answer_key <@ '[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25]'::jsonb
+                 ELSE false END
+             RETURNING attempt.${fields.split(',').join(',attempt.')}`,
+            [...ids,JSON.stringify(answers),revision,submit?randomUUID():null]);
+          if (saved.rows.length) return reply.send(saved.rows[0]);
+        }
+        // Read-only resume, or classify a failed compare-and-set with a fresh snapshot.
+        const current=(await db.query<any>(
+          `SELECT ${fields},answer_key,clock_timestamp() AS server_time
+           FROM ${table} WHERE id=$1 AND user_id=$2`,ids)).rows[0];
+        if (!current) return reply.code(404).send({error:'Attempt unavailable'});
+        const {answer_key,...safe}=current;
+        const keys=key.safeParse(answer_key);
+        if (!keys.success) return reply.code(409).send({error:'Invalid exam configuration'});
+        if (!body) return reply.send({...safe,questionCount:keys.data.length});
+        const {answers,revision,submit}=body.data;
+        if (safe.receipt) {
+          if (submit && JSON.stringify(answers)===JSON.stringify(safe.answers))
+            return reply.send({...safe,replayed:true});
+          return reply.code(409).send({error:'Already submitted'});
+        }
+        if (revision!==safe.revision) return reply.code(409).send({error:'Reload the latest answer sheet'});
+        if (answers.length!==keys.data.length) return reply.code(400).send({error:'Wrong answer count'});
+        return reply.code(409).send({error:'Outside the exam window'});
       } catch (err:any) {
         if (err.code==='42P01') return reply.code(404).send({error:'Apply the CBT blueprint first'});
         throw err;

@@ -4,7 +4,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { AppConfig } from '../config.js';
-import type { DbClient } from '../db/client.js';
+import type { DbClient, DbConnection } from '../db/client.js';
 import { enforceAuthProviderEnabled, type AuthProviderKey } from '../utils/auth-providers.js';
 import { hashPassword, signToken, verifyLoginPassword, verifyToken } from '../utils/crypto.js';
 import { getCanonicalApiUrl } from '../utils/release.js';
@@ -67,6 +67,9 @@ function sanitizeUser(user: Omit<UserRow,'password_hash'>) {
 }
 
 async function issueTokens(user: UserRow, jwtSecret: string, db: DbClient) {
+  return db.transaction(tx=>writeSession(user,jwtSecret,tx));
+}
+async function writeSession(user: UserRow, jwtSecret: string, db: DbConnection) {
   const sid = randomUUID();
   await db.query(`UPDATE _msb_users SET active_session_id = $1, last_login_at = NOW() WHERE id = $2`, [sid, user.id]);
   const accessToken = signToken(
@@ -251,17 +254,19 @@ export function registerAuthRoutes(
         }
 
         const refreshHash = createHash('sha256').update(parsed.data.refreshToken).digest('hex');
-        const consumed = await db.query(
-          `UPDATE _msb_auth_sessions SET revoked_at=NOW()
-           WHERE project_id=$1 AND user_id=$2 AND refresh_hash=$3 AND id=$4
-           AND revoked_at IS NULL AND expires_at>NOW()
-           AND (NOT $5::boolean OR id::text=(SELECT active_session_id FROM _msb_users WHERE id=$2))
-           RETURNING id`,
-          [decoded.projectId,user.id,refreshHash,decoded.sid ?? null,Boolean(request.project!.single_device_auth)]
-        );
-        if (!consumed.rows.length) return reply.code(401).send({error:'Session has been revoked or expired'});
-
-        const tokens = await issueTokens(user, config.jwtSecret, db);
+        const tokens = await db.transaction(async tx=>{
+          const consumed = await tx.query(
+            `UPDATE _msb_auth_sessions SET revoked_at=NOW()
+             WHERE project_id=$1 AND user_id=$2 AND refresh_hash=$3 AND id=$4
+             AND revoked_at IS NULL AND expires_at>NOW()
+             AND (NOT $5::boolean OR id::text=(SELECT active_session_id FROM _msb_users WHERE id=$2))
+             RETURNING id`,
+            [decoded.projectId,user.id,refreshHash,decoded.sid ?? null,Boolean(request.project!.single_device_auth)]
+          );
+          if (!consumed.rows.length) return null;
+          return writeSession(user,config.jwtSecret,tx);
+        });
+        if (!tokens) return reply.code(401).send({error:'Session has been revoked or expired'});
         return reply.send({ user: sanitizeUser(user), ...tokens });
       } catch {
         return reply.code(401).send({ error: 'Invalid or expired refresh token' });

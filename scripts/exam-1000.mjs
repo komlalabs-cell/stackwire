@@ -44,8 +44,8 @@ try {
     const mac=createHmac('sha256',p.serviceKey).update('sw-client:'+u.client+'.'+ts).digest('hex');
     const headers={'x-api-key':p.anonKey,'x-sw-client':u.client+'.'+ts+'.'+mac};
     if(u.token) headers.authorization='Bearer '+u.token;
-    const path=name==='login'?'/v1/auth/login':name==='paper'?'/v1/rest/lessons':'/v1/cbt/attempts/'+u.attempt;
-    const r=await request(servers[u.seq++%2].url,path,headers,name==='login'?'POST':body?'PUT':'GET',body,status);
+    const path=name==='refresh'?'/v1/auth/refresh':name==='login'?'/v1/auth/login':name==='paper'?'/v1/rest/lessons':'/v1/cbt/attempts/'+u.attempt;
+    const r=await request(servers[u.seq++%2].url,path,headers,(name==='login'||name==='refresh')?'POST':body?'PUT':'GET',body,status);
     (stats[name]??=[]).push(Math.round(performance.now()-start));
     return r;
   }
@@ -53,7 +53,8 @@ try {
     await wait(i*60);
     u.seq=i;
     u.client=createHash('sha256').update(u.id).digest('hex');
-    u.token=(await send(u,'login',{email:u.email,password})).accessToken;
+    const session=await send(u,'login',{email:u.email,password});
+    u.token=session.accessToken; u.refresh=session.refreshToken;
     assert(u.token);
     assert.equal((await send(u,'start')).questionCount,50);
     const questions=JSON.parse((await send(u,'paper')).data[0].title);
@@ -63,9 +64,17 @@ try {
     u.choices=questions.map(({options},j)=>(options.indexOf(j+8)+(j<u.expected?0:1))%4);
   }));
   console.log('EXAM login and paper delivery complete');
+  const timed=process.env.TIMED_EXAM==='1';
+  const began=Date.now();
   for(let j=0;j<50;j++){
+    if(timed) await wait(Math.max(0,began+j*6000-Date.now()));
     await Promise.all(students.map(async(u,i)=>{
       await wait((i*37+j*71)%1500);
+      if(timed && j===24) {
+        const renewed=await send(u,'refresh',{refreshToken:u.refresh});
+        assert(renewed.accessToken && renewed.accessToken!==u.token);
+        u.token=renewed.accessToken;
+      }
       u.answers[j]=u.choices[j];
       const payload={revision:j,answers:u.answers};
       const r=await send(u,'save',payload);
@@ -79,6 +88,7 @@ try {
       }
     }));
   }
+  if(timed) await wait(Math.max(0,began+300000-Date.now()));
   await Promise.all(students.map(async u=>{
     const body={revision:50,answers:u.answers,submit:true};
     u.receipt=(await send(u,'submit',body)).receipt;

@@ -341,6 +341,95 @@ ALTER TABLE _msb_products ADD COLUMN IF NOT EXISTS badge TEXT NOT NULL DEFAULT '
 ALTER TABLE _msb_orders ADD COLUMN IF NOT EXISTS payment_method TEXT NOT NULL DEFAULT 'payid_au';
 ALTER TABLE _msb_orders ADD COLUMN IF NOT EXISTS payment_reference TEXT NOT NULL DEFAULT '';
 ALTER TABLE _msb_orders ADD COLUMN IF NOT EXISTS locked_payment_uri TEXT NOT NULL DEFAULT '';
+
+-- v0.5.0+ SQL Editor Saved Queries & History
+CREATE TABLE IF NOT EXISTS _msb_sql_saved_queries (
+  id UUID PRIMARY KEY,
+  project_id UUID NOT NULL REFERENCES _msb_projects(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  query TEXT NOT NULL,
+  read_only BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS _msb_sql_history (
+  id UUID PRIMARY KEY,
+  project_id UUID NOT NULL REFERENCES _msb_projects(id) ON DELETE CASCADE,
+  query TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'ok',
+  row_count INTEGER NOT NULL DEFAULT 0,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  error_message TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_msb_sql_history_project
+  ON _msb_sql_history (project_id, created_at DESC);
+
+-- v0.6.0 Distributed Realtime Sequence & Presence
+CREATE SEQUENCE IF NOT EXISTS _msb_realtime_seq;
+ALTER TABLE _msb_realtime_messages ADD COLUMN IF NOT EXISTS seq BIGINT NOT NULL DEFAULT nextval('_msb_realtime_seq');
+CREATE INDEX IF NOT EXISTS idx_msb_realtime_channel_seq
+  ON _msb_realtime_messages (project_id, channel, seq ASC);
+
+CREATE TABLE IF NOT EXISTS _msb_realtime_presence (
+  project_id UUID NOT NULL REFERENCES _msb_projects(id) ON DELETE CASCADE,
+  channel TEXT NOT NULL,
+  client_id TEXT NOT NULL,
+  user_id TEXT NOT NULL DEFAULT '',
+  state JSONB NOT NULL DEFAULT '{}'::jsonb,
+  last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (project_id, channel, client_id)
+);
+
+-- v0.6.1 Offline Sync Durable Idempotency Keys
+CREATE TABLE IF NOT EXISTS _msb_idempotency_keys (
+  project_id UUID NOT NULL REFERENCES _msb_projects(id) ON DELETE CASCADE,
+  idempotency_key TEXT NOT NULL,
+  method TEXT NOT NULL,
+  path TEXT NOT NULL,
+  status_code INTEGER NOT NULL,
+  response_body JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (project_id, idempotency_key)
+);
+
+-- v0.8.1 Scoped AI / MCP Tokens
+CREATE TABLE IF NOT EXISTS _msb_ai_tokens (
+  id UUID PRIMARY KEY,
+  project_id UUID NOT NULL REFERENCES _msb_projects(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  token_prefix TEXT NOT NULL DEFAULT '',
+  scopes JSONB NOT NULL DEFAULT '["read_only"]'::jsonb,
+  revoked_at TIMESTAMPTZ,
+  last_used_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- v0.9.0 Organizations & Team Members
+CREATE TABLE IF NOT EXISTS _msb_organizations (
+  id UUID PRIMARY KEY,
+  name TEXT NOT NULL,
+  slug TEXT NOT NULL UNIQUE,
+  owner_developer_id UUID REFERENCES _msb_developers(id) ON DELETE SET NULL,
+  plan_tier TEXT NOT NULL DEFAULT 'free',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS _msb_organization_members (
+  organization_id UUID NOT NULL REFERENCES _msb_organizations(id) ON DELETE CASCADE,
+  email TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'developer',
+  status TEXT NOT NULL DEFAULT 'active',
+  invited_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (organization_id, email)
+);
+
+ALTER TABLE _msb_projects ADD COLUMN IF NOT EXISTS environment TEXT NOT NULL DEFAULT 'production';
+ALTER TABLE _msb_projects ADD COLUMN IF NOT EXISTS is_archived BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE _msb_projects ADD COLUMN IF NOT EXISTS organization_id UUID REFERENCES _msb_organizations(id) ON DELETE SET NULL;
 `;
 
 const DEFAULT_PRODUCTS = [

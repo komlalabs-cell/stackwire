@@ -1,20 +1,67 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
+import { z } from 'zod';
 import type { DbClient } from '../db/client.js';
 import type { ProjectRecord } from '../types.js';
 import { generateApiKey } from '../utils/crypto.js';
 import { projectSchemaName, quoteIdent } from '../utils/identifiers.js';
 import { applyBlueprintToProject, BLUEPRINTS } from '../utils/blueprints.js';
+import { buildOpenApiDocument } from '../utils/openapi.js';
+import {
+  getCanonicalApiUrl,
+  MCP_MANIFEST_SCHEMA_VERSION,
+  MCP_PROTOCOL_VERSION,
+  OPENAPI_SPEC_VERSION,
+  STACKWIRE_VERSION,
+} from '../utils/release.js';
+
+export type AiScope =
+  | 'read_only'
+  | 'db_design'
+  | 'dev_access'
+  | 'migrations'
+  | 'storage'
+  | 'auth'
+  | 'deployment';
+
+const AI_SCOPES: AiScope[] = [
+  'read_only',
+  'db_design',
+  'dev_access',
+  'migrations',
+  'storage',
+  'auth',
+  'deployment',
+];
+
+const TOOL_REQUIRED_SCOPE: Record<string, AiScope> = {
+  list_tables: 'read_only',
+  query_rows: 'read_only',
+  list_buckets: 'read_only',
+  list_blueprints: 'read_only',
+  inspect_schema_erd: 'read_only',
+  generate_typescript_types: 'read_only',
+  read_redacted_logs: 'read_only',
+  check_deployment_health: 'read_only',
+  create_table: 'db_design',
+  set_table_policy: 'db_design',
+  apply_blueprint: 'migrations',
+  run_sql: 'migrations',
+  create_bucket: 'storage',
+  deploy_function: 'deployment',
+};
 
 const MCP_TOOLS = [
   {
     name: 'list_projects',
-    description: 'List all projects in My Super Base (unlimited, never auto-pauses).',
+    description: 'List all projects in Stackwire Cloud (platform admin only).',
+    scope: 'admin',
     inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'create_project',
-    description: 'Create a new isolated project with anon & service API keys.',
+    description: 'Create a new isolated project with anon & service API keys (platform admin only).',
+    scope: 'admin',
     inputSchema: {
       type: 'object',
       properties: { name: { type: 'string' }, slug: { type: 'string' }, planTier: { type: 'string' } },
@@ -24,15 +71,37 @@ const MCP_TOOLS = [
   {
     name: 'list_tables',
     description: 'List all tables in a project.',
-    inputSchema: {
-      type: 'object',
-      properties: { projectId: { type: 'string' } },
-      required: ['projectId'],
-    },
+    scope: 'read_only',
+    inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, required: ['projectId'] },
+  },
+  {
+    name: 'inspect_schema_erd',
+    description: 'Inspect project schema, columns, foreign key relationships, indexes, and native RLS status.',
+    scope: 'read_only',
+    inputSchema: { type: 'object', properties: { projectId: { type: 'string' } } },
+  },
+  {
+    name: 'generate_typescript_types',
+    description: 'Generate TypeScript Database interface definitions from the live project schema.',
+    scope: 'read_only',
+    inputSchema: { type: 'object', properties: { projectId: { type: 'string' } } },
+  },
+  {
+    name: 'read_redacted_logs',
+    description: 'Read redacted project API logs and latency telemetry.',
+    scope: 'read_only',
+    inputSchema: { type: 'object', properties: { projectId: { type: 'string' } } },
+  },
+  {
+    name: 'check_deployment_health',
+    description: 'Check Stackwire API version, build commit, and database connectivity.',
+    scope: 'read_only',
+    inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'create_table',
     description: 'Create a PostgreSQL table in a project schema. New tables default to service-only access.',
+    scope: 'db_design',
     inputSchema: {
       type: 'object',
       properties: {
@@ -52,7 +121,8 @@ const MCP_TOOLS = [
   },
   {
     name: 'set_table_policy',
-    description: 'Configure access rules (public, authenticated, owner, service_only) on a table.',
+    description: 'Configure access rules (public, authenticated, owner, service_only) and native Postgres RLS on a table.',
+    scope: 'db_design',
     inputSchema: {
       type: 'object',
       properties: {
@@ -70,188 +140,182 @@ const MCP_TOOLS = [
   {
     name: 'query_rows',
     description: 'Read rows from a project table.',
-    inputSchema: {
-      type: 'object',
-      properties: { projectId: { type: 'string' }, table: { type: 'string' }, limit: { type: 'number' } },
-      required: ['projectId', 'table'],
-    },
+    scope: 'read_only',
+    inputSchema: { type: 'object', properties: { projectId: { type: 'string' }, table: { type: 'string' }, limit: { type: 'number' } }, required: ['projectId', 'table'] },
   },
   {
     name: 'run_sql',
-    description: 'Execute any PostgreSQL query inside a project schema.',
-    inputSchema: {
-      type: 'object',
-      properties: { projectId: { type: 'string' }, query: { type: 'string' } },
-      required: ['projectId', 'query'],
-    },
+    description: 'Execute a safe project-scoped PostgreSQL query inside a project schema.',
+    scope: 'migrations',
+    inputSchema: { type: 'object', properties: { projectId: { type: 'string' }, query: { type: 'string' }, readOnly: { type: 'boolean' } }, required: ['projectId', 'query'] },
   },
   {
     name: 'list_buckets',
     description: 'List storage buckets in a project.',
-    inputSchema: {
-      type: 'object',
-      properties: { projectId: { type: 'string' } },
-      required: ['projectId'],
-    },
+    scope: 'read_only',
+    inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, required: ['projectId'] },
   },
   {
     name: 'create_bucket',
-    description: 'Create a storage bucket in a project.',
-    inputSchema: {
-      type: 'object',
-      properties: { projectId: { type: 'string' }, name: { type: 'string' }, isPublic: { type: 'boolean' } },
-      required: ['projectId', 'name'],
-    },
+    description: 'Create a storage bucket in a project (private by default).',
+    scope: 'storage',
+    inputSchema: { type: 'object', properties: { projectId: { type: 'string' }, name: { type: 'string' }, isPublic: { type: 'boolean' } }, required: ['projectId', 'name'] },
   },
   {
     name: 'deploy_function',
     description: 'Deploy a serverless JavaScript function inside a project.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        projectId: { type: 'string' },
-        slug: { type: 'string' },
-        code: { type: 'string' },
-        description: { type: 'string' },
-      },
-      required: ['projectId', 'slug', 'code'],
-    },
+    scope: 'deployment',
+    inputSchema: { type: 'object', properties: { projectId: { type: 'string' }, slug: { type: 'string' }, code: { type: 'string' }, description: { type: 'string' } }, required: ['projectId', 'slug', 'code'] },
   },
   {
     name: 'update_storefront',
-    description: 'Edit storefront brand name, hero text, menus, or UPI/PayID settings.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        brandName: { type: 'string' },
-        heroTitle: { type: 'string' },
-        heroSubtitle: { type: 'string' },
-        menuItems: { type: 'array', items: { type: 'string' } },
-      },
-    },
+    description: 'Edit storefront brand name, hero text, menus, or UPI/PayID settings (platform admin only).',
+    scope: 'admin',
+    inputSchema: { type: 'object', properties: { brandName: { type: 'string' }, heroTitle: { type: 'string' }, heroSubtitle: { type: 'string' }, menuItems: { type: 'array', items: { type: 'string' } } } },
   },
   {
     name: 'list_blueprints',
-    description: 'List one-click backend blueprints (lms, erp, store, chat) with their tables and policies.',
+    description: 'List one-click backend blueprints with their tables and policies.',
+    scope: 'read_only',
     inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'apply_blueprint',
-    description: 'Apply a one-click backend blueprint (lms, erp, store, or chat) to a project, creating all Postgres tables and safe RLS policies automatically.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        projectId: { type: 'string' },
-        slug: { type: 'string', enum: ['lms', 'erp', 'store', 'chat', 'quiz', 'booking', 'crm', 'blog', 'restaurant'] },
-      },
-      required: ['projectId', 'slug'],
-    },
+    description: 'Apply a one-click backend blueprint to a project, creating all Postgres tables and safe RLS policies automatically.',
+    scope: 'migrations',
+    inputSchema: { type: 'object', properties: { projectId: { type: 'string' }, slug: { type: 'string' } }, required: ['projectId', 'slug'] },
   },
 ];
 
 export function registerMcpAndOpenApiRoutes(
   app: FastifyInstance,
   db: DbClient,
-  requireAdminSecret: (req: any, rep: any) => Promise<unknown>
+  requireAdminSecret: (req: any, rep: any) => Promise<unknown>,
+  requireServiceKey?: (req: any, rep: any) => Promise<unknown>
 ) {
   const llmsText = (baseUrl: string) => `# Stackwire Cloud — AI Coder Integration Guide (/llms.txt)
+Version: ${STACKWIRE_VERSION}
 Base URL: ${baseUrl}
-SDK: npm install @stackwire/js
+
+## SDK Installation (@stackwire/js)
+# Option 1 (when published to npm): npm install @stackwire/js
+# Option 2 (verified tarball / workspace install): npm install ./stackwire-js-${STACKWIRE_VERSION}.tgz
 
 ## Quickstart (@stackwire/js)
 import { createClient } from '@stackwire/js';
-const db = createClient('${baseUrl}', '<PROJECT_ANON_KEY>');
+const stackwire = createClient('${baseUrl}', '<PROJECT_ANON_KEY>', {
+  compatibility: 'supabase',
+});
 
-// Auth
-await db.auth.signUp({ email, password });
-await db.auth.signInWithPassword({ email, password });
-db.auth.signInWithOAuth({ provider: 'google', redirectTo: window.location.origin });
+// Auth (Email/Password, OTP, Magic Link, Anonymous, MFA)
+await stackwire.auth.signUp({ email, password });
+await stackwire.auth.signInWithPassword({ email, password });
+await stackwire.auth.signInWithOtp({ email });
+await stackwire.auth.verifyOtp({ email, code: '123456' });
 
-// Database CRUD + Nested Joins + Live Sync
-const { data } = await db.from('courses').select('*').include('lessons').eq('active', true).execute();
-await db.from('courses').insert({ title: 'UPSC GS' });
-await db.from('answers').upsert({ attempt_key: 'u1_q1', answer: 'B' }, 'attempt_key');
-const unsub = db.from('messages').order('created_at', false).subscribe((rows) => console.log(rows));
+// Database CRUD (awaited directly OR with .execute())
+const { data, error } = await stackwire.from('students').select('*').eq('active', true);
+await stackwire.from('students').insert({ name: 'Asha' });
 
-// Storage & Edge Functions
-await db.storage.from('pdfs').upload('notes.pdf', base64String, 'application/pdf');
-await db.realtime.publish('room_1', 'chat', { text: 'Hello' });
+// Offline-First Sync
+await stackwire.offline.enable();
+await stackwire.offline.sync();
 
-## MCP Server (Cursor, Claude Desktop, Antigravity, Windsurf)
+// Storage (Private by default) & Realtime (SSE + WS + Cursor)
+await stackwire.storage.from('documents').upload('notes.pdf', base64String, 'application/pdf');
+await stackwire.realtime.publish('room_1', 'chat', { text: 'Hello' });
+
+## Scoped MCP Server (Antigravity, Gemini, Cursor, Claude Code, Codex, ChatGPT)
 Endpoint: POST ${baseUrl}/v1/mcp
-Auth Header: x-api-key: <PROJECT_SERVICE_KEY> (or x-admin-secret for platform admin)
+Auth Header: x-api-key: <SCOPED_AI_TOKEN> (default scope: read_only; create via POST /v1/ai/tokens)
 
-## OpenAPI 3.0 (ChatGPT Actions)
+## OpenAPI ${OPENAPI_SPEC_VERSION}
 Spec URL: ${baseUrl}/v1/openapi.json
+Discovery Manifest: ${baseUrl}/v1/mcp/manifest
 `;
 
   app.get('/llms.txt', async (request, reply) => {
-    const baseUrl = `${request.protocol}://${request.hostname}`;
+    const baseUrl = getCanonicalApiUrl(request);
     return reply.header('Content-Type', 'text/plain; charset=utf-8').send(llmsText(baseUrl));
   });
 
   app.get('/v1/llms.txt', async (request, reply) => {
-    const baseUrl = `${request.protocol}://${request.hostname}`;
+    const baseUrl = getCanonicalApiUrl(request);
     return reply.header('Content-Type', 'text/plain; charset=utf-8').send(llmsText(baseUrl));
   });
 
   app.get('/v1/openapi.json', async (request, reply) => {
-    const baseUrl = `${request.protocol}://${request.hostname}`;
-    return reply.send({
-      openapi: '3.0.3',
-      info: {
-        title: 'Stackwire Cloud API',
-        version: '0.5.0',
-        description:
-          'Stackwire BaaS API compatible with Bolt, Cursor, Anthropic Claude, OpenAI GPT-4o / ChatGPT Actions, Google Gemini, Codex, and Antigravity.',
-      },
-      servers: [{ url: baseUrl }],
-      paths: {
-        '/health': { get: { summary: 'Health check' } },
-        '/v1/platform/projects': {
-          get: { summary: 'List projects (x-admin-secret)' },
-          post: { summary: 'Create project (x-admin-secret)' },
-        },
-        '/v1/auth/signup': { post: { summary: 'Sign up project user' } },
-        '/v1/auth/login': { post: { summary: 'Log in project user' } },
-        '/v1/tables': {
-          get: { summary: 'List project tables' },
-          post: { summary: 'Create project table (supports foreign keys)' },
-        },
-        '/v1/policies/{table}': {
-          get: { summary: 'Get table access policy' },
-          put: { summary: 'Set table access policy (public/authenticated/owner/service_only)' },
-        },
-        '/v1/rest/{table}': {
-          get: { summary: 'Query rows (supports filters, order, limit, count=exact)' },
-          post: { summary: 'Insert or upsert rows (?on_conflict=...)' },
-          patch: { summary: 'Update rows' },
-          delete: { summary: 'Delete rows' },
-        },
-        '/v1/sql': { post: { summary: 'Execute SQL in project schema' } },
-        '/v1/functions': {
-          get: { summary: 'List serverless functions' },
-          post: { summary: 'Deploy serverless function' },
-        },
-        '/v1/functions/{slug}/invoke': { post: { summary: 'Invoke serverless function' } },
-        '/v1/storage/buckets': {
-          get: { summary: 'List storage buckets' },
-          post: { summary: 'Create storage bucket' },
-        },
-        '/v1/ai/assist': { post: { summary: 'AI Schema & SQL Copilot (Claude/OpenAI/Gemini)' } },
-        '/v1/ai/chat': { post: { summary: 'Storefront AI Assistant' } },
-        '/v1/mcp': { post: { summary: 'JSON-RPC 2.0 MCP Server endpoint' } },
-      },
-    });
+    const baseUrl = getCanonicalApiUrl(request);
+    return reply.send(buildOpenApiDocument(baseUrl));
   });
+
+  // ---- Scoped AI / MCP Token Management (defaults to read_only) ----
+  if (requireServiceKey) {
+    app.get('/v1/ai/tokens', { preHandler: requireServiceKey }, async (request, reply) => {
+      const res = await db.query(
+        `SELECT id, name, token_prefix, scopes, revoked_at, last_used_at, created_at
+         FROM _msb_ai_tokens WHERE project_id = $1 ORDER BY created_at DESC`,
+        [request.project!.id]
+      );
+      return reply.send({ tokens: res.rows });
+    });
+
+    app.post('/v1/ai/tokens', { preHandler: requireServiceKey }, async (request, reply) => {
+      const parsed = z
+        .object({
+          name: z.string().trim().min(1).max(80),
+          scopes: z.array(z.enum(AI_SCOPES as [AiScope, ...AiScope[]])).min(1).default(['read_only']),
+        })
+        .safeParse(request.body);
+      if (!parsed.success) {
+        return reply.code(400).send({ error: 'name and valid scopes required', allowedScopes: AI_SCOPES });
+      }
+      const rawToken = `sw_ai_${randomBytes(24).toString('base64url')}`;
+      const tokenHash = createHash('sha256').update(rawToken).digest('hex');
+      const tokenPrefix = rawToken.slice(0, 14);
+      const id = randomUUID();
+      await db.query(
+        `INSERT INTO _msb_ai_tokens (id, project_id, name, token_hash, token_prefix, scopes)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
+        [id, request.project!.id, parsed.data.name, tokenHash, tokenPrefix, JSON.stringify(parsed.data.scopes)]
+      );
+      return reply.code(201).send({
+        token: { id, name: parsed.data.name, tokenPrefix, scopes: parsed.data.scopes },
+        secret: rawToken,
+      });
+    });
+
+    app.delete('/v1/ai/tokens/:id', { preHandler: requireServiceKey }, async (request, reply) => {
+      const { id } = request.params as { id: string };
+      await db.query(
+        `UPDATE _msb_ai_tokens SET revoked_at = NOW() WHERE id = $1 AND project_id = $2`,
+        [id, request.project!.id]
+      );
+      return reply.send({ revoked: id });
+    });
+  }
 
   app.post('/v1/mcp', async (request, reply) => {
     let scopedProjectId: string | null = null;
+    let grantedScopes: Set<string> | null = null;
     const apiKey =
       (request.headers['x-api-key'] as string | undefined) ??
       (request.headers['apikey'] as string | undefined);
 
-    if (apiKey?.startsWith('msb_service_')) {
+    if (apiKey?.startsWith('sw_ai_')) {
+      const tokenHash = createHash('sha256').update(apiKey.trim()).digest('hex');
+      const tRes = await db.query<{ id: string; project_id: string; scopes: string[]; revoked_at: string | null }>(
+        `SELECT id, project_id, scopes, revoked_at FROM _msb_ai_tokens WHERE token_hash = $1 LIMIT 1`,
+        [tokenHash]
+      );
+      const tok = tRes.rows[0];
+      if (!tok || tok.revoked_at) {
+        return reply.code(401).send({ error: 'Invalid or revoked AI token' });
+      }
+      scopedProjectId = tok.project_id;
+      grantedScopes = new Set(Array.isArray(tok.scopes) ? tok.scopes : ['read_only']);
+      await db.query(`UPDATE _msb_ai_tokens SET last_used_at = NOW() WHERE id = $1`, [tok.id]).catch(() => {});
+    } else if (apiKey?.startsWith('msb_service_')) {
       const pRes = await db.query<{ id: string }>(
         `SELECT id FROM _msb_projects WHERE service_key = $1 LIMIT 1`,
         [apiKey.trim()]
@@ -279,8 +343,8 @@ Spec URL: ${baseUrl}/v1/openapi.json
         jsonrpc: '2.0',
         id,
         result: {
-          protocolVersion: '2024-11-05',
-          serverInfo: { name: 'my-super-base-mcp', version: '0.4.0' },
+          protocolVersion: MCP_PROTOCOL_VERSION,
+          serverInfo: { name: 'stackwire-mcp', version: STACKWIRE_VERSION },
           capabilities: { tools: {} },
         },
       });
@@ -300,6 +364,22 @@ Spec URL: ${baseUrl}/v1/openapi.json
             id,
             error: { code: -32603, message: `Tool "${toolName}" requires platform admin secret` },
           });
+        }
+        if (grantedScopes) {
+          const requiredScope = TOOL_REQUIRED_SCOPE[toolName] ?? 'dev_access';
+          const allowed =
+            grantedScopes.has(requiredScope) ||
+            (requiredScope !== 'deployment' && grantedScopes.has('dev_access'));
+          if (!allowed) {
+            return reply.send({
+              jsonrpc: '2.0',
+              id,
+              error: {
+                code: -32603,
+                message: `AI token lacks required scope "${requiredScope}" for tool "${toolName}"`,
+              },
+            });
+          }
         }
         args.projectId = scopedProjectId;
       }
@@ -456,9 +536,32 @@ Spec URL: ${baseUrl}/v1/openapi.json
             }
             const applied = await applyBlueprintToProject(db, targetProjectId, slug);
             if (!applied) {
-              throw new Error(`Unknown blueprint "${slug}". Valid values: lms, erp, store, chat, quiz, booking, crm, blog, restaurant`);
+              throw new Error(`Unknown blueprint "${slug}". Valid values: ${BLUEPRINTS.map((b) => b.slug).join(', ')}`);
             }
             data = applied;
+            break;
+          }
+          case 'inspect_schema_erd':
+          case 'generate_typescript_types':
+          case 'read_redacted_logs': {
+            const targetProjectId = String(args.projectId ?? scopedProjectId ?? '');
+            const ownerKey = (await db.query<{ service_key: string }>(
+              `SELECT service_key FROM _msb_projects WHERE id = $1`, [targetProjectId]
+            )).rows[0]?.service_key;
+            if (!ownerKey) throw new Error('Project not found');
+            const targetUrl =
+              toolName === 'inspect_schema_erd'
+                ? '/v1/schema/erd'
+                : toolName === 'generate_typescript_types'
+                ? '/v1/schema/types'
+                : '/v1/logs/stats';
+            const resp = await app.inject({ method: 'GET', url: targetUrl, headers: { 'x-api-key': ownerKey } });
+            data = resp.json();
+            break;
+          }
+          case 'check_deployment_health': {
+            const resp = await app.inject({ method: 'GET', url: '/health' });
+            data = resp.json();
             break;
           }
           default:
@@ -495,15 +598,16 @@ Spec URL: ${baseUrl}/v1/openapi.json
 
   // Universal AI Plugin Manifest (ChatGPT / Codex / Agent Loaders)
   app.get('/.well-known/ai-plugin.json', async (request, reply) => {
-    const baseUrl = `${request.protocol}://${request.hostname}`;
+    const baseUrl = getCanonicalApiUrl(request);
     return reply.send({
       schema_version: 'v1',
+      api_version: STACKWIRE_VERSION,
       name_for_human: 'Stackwire Cloud',
       name_for_model: 'stackwire',
       description_for_human:
-        'Create and manage Postgres tables, RLS policies, Auth, Storage, Realtime, Edge Functions, and one-click LMS/ERP/Store blueprints.',
+        'Create and manage Postgres tables, native RLS policies, Auth/OTP/MFA, Storage, Distributed Realtime, and one-click blueprints.',
       description_for_model:
-        'Use Stackwire Cloud APIs or MCP server to provision PostgreSQL schemas, run SQL, manage row access policies, store files, manage auth users, and apply one-click blueprints (lms, erp, store, chat).',
+        'Use Stackwire Cloud APIs or scoped MCP server to inspect schemas, run safe project SQL, manage row access policies, store files, manage auth users, and apply one-click blueprints.',
       auth: {
         type: 'service_http',
         authorization_type: 'custom',
@@ -522,35 +626,45 @@ Spec URL: ${baseUrl}/v1/openapi.json
 
   // Machine-readable MCP Discovery Manifest (Antigravity, Cursor, Claude, Codex, Gemini)
   app.get('/v1/mcp/manifest', async (request, reply) => {
-    const baseUrl = `${request.protocol}://${request.hostname}`;
+    const baseUrl = getCanonicalApiUrl(request);
     return reply.send({
       name: 'stackwire',
-      version: '1.0.0',
+      version: STACKWIRE_VERSION,
+      manifestSchemaVersion: MCP_MANIFEST_SCHEMA_VERSION,
+      mcpProtocolVersion: MCP_PROTOCOL_VERSION,
+      openApiSpecVersion: OPENAPI_SPEC_VERSION,
+      defaultScope: 'read_only',
+      availableScopes: AI_SCOPES,
       mcpUrl: `${baseUrl}/v1/mcp`,
       openApiUrl: `${baseUrl}/v1/openapi.json`,
       aiPluginUrl: `${baseUrl}/.well-known/ai-plugin.json`,
       llmsTxtUrl: `${baseUrl}/llms.txt`,
       authHeader: 'x-api-key',
-      tools: MCP_TOOLS.map((t) => ({ name: t.name, description: t.description })),
+      tools: MCP_TOOLS.map((t) => ({ name: t.name, description: t.description, scope: t.scope })),
       configs: {
         antigravity: {
           mcpServers: {
-            stackwire: { url: `${baseUrl}/v1/mcp`, headers: { 'x-api-key': '<PROJECT_SERVICE_KEY>' } },
+            stackwire: { url: `${baseUrl}/v1/mcp`, headers: { 'x-api-key': '<SCOPED_AI_TOKEN>' } },
           },
         },
         cursor: {
           mcpServers: {
-            stackwire: { url: `${baseUrl}/v1/mcp`, headers: { 'x-api-key': '<PROJECT_SERVICE_KEY>' } },
+            stackwire: { url: `${baseUrl}/v1/mcp`, headers: { 'x-api-key': '<SCOPED_AI_TOKEN>' } },
           },
         },
-        claudeDesktop: {
+        claudeCode: {
           mcpServers: {
-            stackwire: { url: `${baseUrl}/v1/mcp`, headers: { 'x-api-key': '<PROJECT_SERVICE_KEY>' } },
+            stackwire: { url: `${baseUrl}/v1/mcp`, headers: { 'x-api-key': '<SCOPED_AI_TOKEN>' } },
+          },
+        },
+        gemini: {
+          mcpServers: {
+            stackwire: { url: `${baseUrl}/v1/mcp`, headers: { 'x-api-key': '<SCOPED_AI_TOKEN>' } },
           },
         },
         codex: {
           command: 'curl',
-          notes: `Read ${baseUrl}/llms.txt and call ${baseUrl}/v1/mcp with header x-api-key`,
+          notes: `Read ${baseUrl}/llms.txt and call ${baseUrl}/v1/mcp with header x-api-key: <SCOPED_AI_TOKEN>`,
         },
       },
     });

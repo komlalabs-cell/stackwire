@@ -42,7 +42,7 @@ export async function buildApp(options: BuildAppOptions) {
 
   await runMigrations(db);
 
-  const app = Fastify({ logger, bodyLimit: 10 * 1024 * 1024 });
+  const app = Fastify({ logger, trustProxy: true, bodyLimit: 10 * 1024 * 1024 });
   const allowedOrigins = (process.env.CORS_ALLOWED_ORIGINS ?? '')
     .split(',')
     .map((o) => o.trim())
@@ -149,12 +149,12 @@ export async function buildApp(options: BuildAppOptions) {
   registerPolicyRoutes(app, db, auth.requireServiceKey);
   registerRestRoutes(app, db, auth.requireProjectKey, realtimeHub);
   registerRealtimeRoutes(app, db, realtimeHub, auth.requireProjectKey);
-  registerSqlRoutes(app, db, auth.requireServiceKey, config.trustedExecution);
+  registerSqlRoutes(app, db, auth.requireServiceKey, config.safeProjectSql);
   registerStorageRoutes(app, db, config, {
     requireProjectKey: auth.requireProjectKey,
     requireServiceKey: auth.requireServiceKey,
   });
-  registerMcpAndOpenApiRoutes(app, db, auth.requireAdminSecret);
+  registerMcpAndOpenApiRoutes(app, db, auth.requireAdminSecret, auth.requireServiceKey);
   registerStoreRoutes(app, db, auth.requireAdminSecret);
   registerFunctionRoutes(app, db, {
     requireProjectKey: auth.requireProjectKey,

@@ -417,6 +417,143 @@ export const BLUEPRINTS: BlueprintDef[] = [
       },
     ],
   },
+  {
+    slug: 'clinic',
+    name: 'Clinic Management',
+    description: 'Clinicians, appointment schedules, visit notes, and private patient files.',
+    tables: [
+      {
+        name: 'clinic_doctors',
+        columns: [
+          { name: 'full_name', type: 'text', nullable: false },
+          { name: 'specialty', type: 'text' },
+          { name: 'is_active', type: 'boolean' },
+        ],
+        policy: { selectRule: 'public', insertRule: 'service_only', updateRule: 'service_only', deleteRule: 'service_only', ownerColumn: 'user_id' },
+      },
+      {
+        name: 'clinic_appointments',
+        columns: [
+          { name: 'user_id', type: 'uuid' },
+          { name: 'doctor_id', type: 'uuid' },
+          { name: 'scheduled_at', type: 'timestamp', nullable: false },
+          { name: 'status', type: 'text' },
+          { name: 'notes', type: 'text' },
+        ],
+        policy: { selectRule: 'owner', insertRule: 'authenticated', updateRule: 'owner', deleteRule: 'service_only', ownerColumn: 'user_id' },
+      },
+    ],
+  },
+  {
+    slug: 'inventory',
+    name: 'Inventory Management',
+    description: 'Warehouses, SKUs, stock levels, and audit-logged stock movements.',
+    tables: [
+      {
+        name: 'inventory_items',
+        columns: [
+          { name: 'sku', type: 'text', nullable: false },
+          { name: 'name', type: 'text', nullable: false },
+          { name: 'quantity', type: 'integer', nullable: false },
+          { name: 'reorder_level', type: 'integer' },
+          { name: 'unit_cost', type: 'numeric' },
+        ],
+        policy: { selectRule: 'authenticated', insertRule: 'service_only', updateRule: 'service_only', deleteRule: 'service_only', ownerColumn: 'user_id' },
+      },
+      {
+        name: 'stock_movements',
+        columns: [
+          { name: 'item_id', type: 'uuid' },
+          { name: 'user_id', type: 'uuid' },
+          { name: 'delta', type: 'integer', nullable: false },
+          { name: 'reason', type: 'text' },
+        ],
+        policy: { selectRule: 'authenticated', insertRule: 'authenticated', updateRule: 'service_only', deleteRule: 'service_only', ownerColumn: 'user_id' },
+      },
+    ],
+  },
+  {
+    slug: 'community',
+    name: 'Community Platform',
+    description: 'Discussion channels, posts, replies, and member profiles.',
+    tables: [
+      {
+        name: 'community_posts',
+        columns: [
+          { name: 'user_id', type: 'uuid' },
+          { name: 'title', type: 'text', nullable: false },
+          { name: 'body', type: 'text', nullable: false },
+          { name: 'category', type: 'text' },
+        ],
+        policy: { selectRule: 'public', insertRule: 'authenticated', updateRule: 'owner', deleteRule: 'owner', ownerColumn: 'user_id' },
+      },
+      {
+        name: 'community_replies',
+        columns: [
+          { name: 'post_id', type: 'uuid' },
+          { name: 'user_id', type: 'uuid' },
+          { name: 'body', type: 'text', nullable: false },
+        ],
+        policy: { selectRule: 'public', insertRule: 'authenticated', updateRule: 'owner', deleteRule: 'owner', ownerColumn: 'user_id' },
+      },
+    ],
+  },
+  {
+    slug: 'field_service',
+    name: 'Field Service Management',
+    description: 'Field visits, expense reports, evidence uploads, and offline-ready job status.',
+    tables: [
+      {
+        name: 'field_visits',
+        columns: [
+          { name: 'user_id', type: 'uuid' },
+          { name: 'site_name', type: 'text', nullable: false },
+          { name: 'status', type: 'text' },
+          { name: 'notes', type: 'text' },
+          { name: 'evidence_path', type: 'text' },
+        ],
+        policy: { selectRule: 'owner', insertRule: 'authenticated', updateRule: 'owner', deleteRule: 'service_only', ownerColumn: 'user_id' },
+      },
+      {
+        name: 'field_expenses',
+        columns: [
+          { name: 'user_id', type: 'uuid' },
+          { name: 'visit_id', type: 'uuid' },
+          { name: 'amount', type: 'numeric', nullable: false },
+          { name: 'category', type: 'text' },
+          { name: 'approved', type: 'boolean' },
+        ],
+        policy: { selectRule: 'owner', insertRule: 'authenticated', updateRule: 'service_only', deleteRule: 'service_only', ownerColumn: 'user_id' },
+      },
+    ],
+  },
+  {
+    slug: 'events',
+    name: 'Event Management',
+    description: 'Events, ticket tiers, registrations, and check-in tracking.',
+    tables: [
+      {
+        name: 'events',
+        columns: [
+          { name: 'title', type: 'text', nullable: false },
+          { name: 'venue', type: 'text' },
+          { name: 'starts_at', type: 'timestamp', nullable: false },
+          { name: 'capacity', type: 'integer' },
+        ],
+        policy: { selectRule: 'public', insertRule: 'service_only', updateRule: 'service_only', deleteRule: 'service_only', ownerColumn: 'user_id' },
+      },
+      {
+        name: 'event_registrations',
+        columns: [
+          { name: 'event_id', type: 'uuid' },
+          { name: 'user_id', type: 'uuid' },
+          { name: 'ticket_code', type: 'text' },
+          { name: 'checked_in', type: 'boolean' },
+        ],
+        policy: { selectRule: 'owner', insertRule: 'authenticated', updateRule: 'service_only', deleteRule: 'service_only', ownerColumn: 'user_id' },
+      },
+    ],
+  },
 ];
 
 export async function applyBlueprintToProject(db: DbClient, projectId: string, slug: string) {

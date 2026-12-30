@@ -227,8 +227,10 @@ export default function DeveloperDashboardPage() {
   const [rtEvent, setRtEvent] = useState('message');
   const [rtPayload, setRtPayload] = useState('{"text": "Hello from Stackwire Realtime"}');
   const [rtMessages, setRtMessages] = useState<
-    Array<{ id: string; channel: string; event: string; sender_id: string; payload: unknown; created_at: string }>
+    Array<{ id: string; seq?: number; channel: string; event: string; sender_id: string; payload: unknown; created_at: string }>
   >([]);
+  const [rtTransport, setRtTransport] = useState<'connecting' | 'sse' | 'polling' | 'offline'>('offline');
+  const [apiHealthInfo, setApiHealthInfo] = useState<{ version?: string; commit?: string } | null>(null);
 
   // Backups
   const [backupLoading, setBackupLoading] = useState(false);
@@ -254,7 +256,7 @@ export default function DeveloperDashboardPage() {
   const [selectedBucket, setSelectedBucket] = useState('');
   const [bucketFiles, setBucketFiles] = useState<StorageFileMeta[]>([]);
   const [newBucketName, setNewBucketName] = useState('');
-  const [newBucketPublic, setNewBucketPublic] = useState(true);
+  const [newBucketPublic, setNewBucketPublic] = useState(false);
 
   // Functions
   const [functionsList, setFunctionsList] = useState<EdgeFnMeta[]>([]);
@@ -283,6 +285,95 @@ export default function DeveloperDashboardPage() {
       receipt_brand_name: string;
     }>
   >([]);
+
+  useEffect(() => {
+    fetch(`${API_BASE}/health`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => { if (data) setApiHealthInfo({ version: data.version, commit: data.commit }); })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (tab !== 'realtime' || !activeProj) {
+      setRtTransport('offline');
+      return;
+    }
+    let cancelled = false;
+    let lastSeq = 0;
+    let es: EventSource | null = null;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+
+    const mergeMessages = (incoming: Array<{ id: string; seq?: number; channel: string; event: string; sender_id: string; payload: unknown; created_at: string }>) => {
+      if (!incoming.length) return;
+      for (const m of incoming) {
+        if (typeof m.seq === 'number' && m.seq > lastSeq) lastSeq = m.seq;
+      }
+      setRtMessages((prev) => {
+        const map = new Map(prev.map((item) => [item.id, item]));
+        for (const item of incoming) map.set(item.id, item);
+        return Array.from(map.values()).slice(-100);
+      });
+    };
+
+    const startPolling = () => {
+      if (cancelled || pollTimer) return;
+      setRtTransport('polling');
+      pollTimer = setInterval(async () => {
+        if (cancelled) return;
+        try {
+          const hist = await apiFetch<{ messages: typeof rtMessages }>( 
+            `/v1/realtime/messages?channel=${encodeURIComponent(rtChannel)}&after=${lastSeq}&limit=50`,
+            { apiKey: activeProj.serviceKey }
+          );
+          mergeMessages(hist.messages ?? []);
+        } catch {
+          if (!cancelled) setRtTransport('offline');
+        }
+      }, 2500);
+    };
+
+    setRtTransport('connecting');
+    apiFetch<{ messages: typeof rtMessages }>(
+      `/v1/realtime/messages?channel=${encodeURIComponent(rtChannel)}&limit=50`,
+      { apiKey: activeProj.serviceKey }
+    )
+      .then((hist) => {
+        if (cancelled) return;
+        const initial = hist.messages ?? [];
+        setRtMessages(initial);
+        for (const m of initial) {
+          if (typeof m.seq === 'number' && m.seq > lastSeq) lastSeq = m.seq;
+        }
+        if (typeof EventSource !== 'undefined') {
+          const streamUrl = `${API_BASE}/v1/realtime/stream?channel=${encodeURIComponent(rtChannel)}&apiKey=${encodeURIComponent(activeProj.serviceKey)}&after=${lastSeq}`;
+          es = new EventSource(streamUrl);
+          es.addEventListener('connected', () => { if (!cancelled) setRtTransport('sse'); });
+          es.addEventListener('message', (ev) => {
+            if (cancelled) return;
+            try {
+              const msg = JSON.parse((ev as MessageEvent).data);
+              mergeMessages([msg]);
+            } catch {}
+          });
+          es.onerror = () => {
+            es?.close();
+            es = null;
+            startPolling();
+          };
+        } else {
+          startPolling();
+        }
+      })
+      .catch(() => {
+        if (!cancelled) startPolling();
+      });
+
+    return () => {
+      cancelled = true;
+      es?.close();
+      if (pollTimer) clearInterval(pollTimer);
+    };
+  }, [tab, activeProj, rtChannel]);
 
   useEffect(() => {
     const savedTheme = window.localStorage.getItem('stackwire_dash_theme') as DashTheme | null;
@@ -773,6 +864,7 @@ export default function DeveloperDashboardPage() {
                   Stackwire Studio{' '}
                   <span className="ml-1 rounded bg-emerald-500/15 px-1.5 py-0.5 align-middle font-mono text-[10px] font-semibold text-emerald-500">
                     {STACKWIRE_RELEASE.split(' · ')[0]}
+                    {apiHealthInfo?.version ? ` · API v${apiHealthInfo.version}` : ''}
                   </span>
                 </h1>
                 <p className={`text-xs ${t.muted}`}>Postgres, Auth, Storage, Realtime &amp; MCP</p>
@@ -2190,12 +2282,17 @@ export default function DeveloperDashboardPage() {
                         checked={newBucketPublic}
                         onChange={(e) => setNewBucketPublic(e.target.checked)}
                       />
-                      Public bucket
+                      Public bucket (private by default)
                     </label>
                     <button className="flex items-center gap-1 rounded-lg bg-emerald-500 px-4 py-1.5 text-xs font-bold text-zinc-950">
                       <Plus className="h-3.5 w-3.5" />
                       Create Bucket
                     </button>
+                    {newBucketPublic && (
+                      <span className="w-full text-[11px] text-amber-500">
+                        Warning: Public buckets expose uploaded objects without authentication.
+                      </span>
+                    )}
                   </form>
 
                   <div className="grid gap-4 lg:grid-cols-4">
@@ -2820,12 +2917,30 @@ Use @stackwire/js: createClient('${API_BASE}', '${activeProj.anonKey}').`}
               {/* REALTIME */}
               {tab === 'realtime' && activeProj && (
                 <div className="p-6 space-y-5 max-w-4xl">
-                  <div>
-                    <h1 className={`text-xl font-bold ${t.heading}`}>Realtime &amp; Messaging Inspector</h1>
-                    <p className={`text-xs ${t.muted}`}>
-                      Publish and inspect messages over HTTP + WebSocket channels (ideal for chat,
-                      notifications, and live LMS updates).
-                    </p>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h1 className={`text-xl font-bold ${t.heading}`}>Realtime &amp; Messaging Inspector</h1>
+                      <p className={`text-xs ${t.muted}`}>
+                        Live distributed channel stream over Server-Sent Events with automatic cursor-polling fallback.
+                      </p>
+                    </div>
+                    <span
+                      className={`rounded-full border px-2.5 py-1 font-mono text-[11px] ${
+                        rtTransport === 'sse'
+                          ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-500'
+                          : rtTransport === 'polling'
+                            ? 'border-amber-500/40 bg-amber-500/10 text-amber-500'
+                            : `${t.border} ${t.muted}`
+                      }`}
+                    >
+                      {rtTransport === 'sse'
+                        ? 'Live · Server-Sent Events'
+                        : rtTransport === 'polling'
+                          ? 'Live · HTTP Polling'
+                          : rtTransport === 'connecting'
+                            ? 'Connecting…'
+                            : 'Offline'}
+                    </span>
                   </div>
 
                   <div className={`rounded-xl border p-5 space-y-3 ${t.card}`}>

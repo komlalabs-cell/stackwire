@@ -346,4 +346,74 @@ export function registerStorageRoutes(
       return reply.send({ deleted: safePath });
     }
   );
+
+  // Rename / Move Object within a bucket
+  app.post(
+    '/v1/storage/buckets/:bucket/move',
+    { preHandler: middleware.requireProjectKey },
+    async (request, reply) => {
+      const { bucket } = request.params as { bucket: string };
+      const parsed = z
+        .object({ fromPath: z.string().min(1).max(300), toPath: z.string().min(1).max(300) })
+        .safeParse(request.body);
+      if (!parsed.success) return reply.code(400).send({ error: 'fromPath and toPath are required' });
+
+      const projectId = request.project!.id;
+      let fromSafe: string;
+      let toSafe: string;
+      try {
+        fromSafe = sanitizeObjectPath(parsed.data.fromPath);
+        toSafe = sanitizeObjectPath(parsed.data.toPath);
+      } catch (err: any) {
+        return reply.code(400).send({ error: err.message });
+      }
+
+      const objRes = await db.query<{ id: string; mime_type: string; size_bytes: number; owner_id: string | null }>(
+        `SELECT id, mime_type, size_bytes, owner_id FROM _msb_objects
+         WHERE project_id = $1 AND bucket_name = $2 AND object_path = $3 LIMIT 1`,
+        [projectId, bucket, fromSafe]
+      );
+      const obj = objRes.rows[0];
+      if (!obj) return reply.code(404).send({ error: 'Source file not found' });
+      if (request.keyRole !== 'service' && obj.owner_id !== request.authUser?.id) {
+        return reply.code(403).send({ error: 'Not authorized to move this file' });
+      }
+
+      const data = await driver.getObject(projectId, bucket, fromSafe);
+      if (!data) return reply.code(404).send({ error: 'Source file bytes missing' });
+
+      await db.transaction(async (tx) => {
+        await driver.putObject(projectId, bucket, toSafe, data, obj.mime_type || 'application/octet-stream', tx);
+        await tx.query(
+          `UPDATE _msb_objects SET object_path = $1 WHERE id = $2`,
+          [toSafe, obj.id]
+        );
+        if (fromSafe !== toSafe) {
+          await driver.deleteObject(projectId, bucket, fromSafe, tx);
+        }
+      });
+
+      return reply.send({ moved: true, fromPath: fromSafe, toPath: toSafe });
+    }
+  );
+
+  // Storage Usage Monitoring
+  app.get(
+    '/v1/storage/usage',
+    { preHandler: middleware.requireServiceKey },
+    async (request, reply) => {
+      const res = await db.query<{ bucket_name: string; objects: number; bytes: string | number }>(
+        `SELECT bucket_name, COUNT(*)::int AS objects, COALESCE(SUM(size_bytes), 0) AS bytes
+         FROM _msb_objects WHERE project_id = $1 GROUP BY bucket_name ORDER BY bucket_name ASC`,
+        [request.project!.id]
+      );
+      const totalBytes = res.rows.reduce((sum, r) => sum + Number(r.bytes ?? 0), 0);
+      const totalObjects = res.rows.reduce((sum, r) => sum + Number(r.objects ?? 0), 0);
+      return reply.send({
+        totalObjects,
+        totalBytes,
+        buckets: res.rows.map((r) => ({ bucket: r.bucket_name, objects: r.objects, bytes: Number(r.bytes ?? 0) })),
+      });
+    }
+  );
 }

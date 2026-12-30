@@ -1,0 +1,25 @@
+name: Stackwire CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build:sdk
+      - run: npm run build:api
+      - run: npm run build:web
+      - run: npm run test:api
+      - name: Verify @stackwire/js tarball packaging
+        working-directory: packages/sdk
+        run: npm pack --dry-run

@@ -1,30 +1,26 @@
 # Changelog
 
-All notable changes to Stackwire are documented in this file.
+## [0.9.5] - 2026-12-30
+### Fixed
+- **Defect 01**: Enforced per-project auth provider toggles server-side across Email/Password, Email OTP, SMS OTP, Magic Links, Anonymous Auth, Google, GitHub, Apple, and Microsoft OAuth (`403 provider_disabled`, zero `devInbox` leakage).
+- **Defect 02**: Packaged `@stackwire/js` v0.9.5 with dual ESM + CommonJS exports, TypeScript declarations, `README.md`, verified `npm pack` tarball, and isolated sample-app import verification.
+- **Defect 03**: Forced canonical HTTPS URLs behind reverse proxies (`trustProxy: true`) across `/llms.txt`, `/v1/mcp/manifest`, `/.well-known/ai-plugin.json`, `/v1/openapi.json`, and OAuth callbacks.
+- **Defect 04**: Unified version reporting to `0.9.5` across `release.ts`, `/health`, OpenAPI, MCP manifest, root/api/web/sdk `package.json`, and Dashboard Studio header (with live `/health` API version check).
+- **Defect 05**: Expanded `/v1/openapi.json` to a complete OpenAPI 3.0.3 specification covering Auth, OTP, MFA, SQL, Realtime, Storage, Policies, Backups, Logs, and AI tokens.
+- **Defect 06**: Changed default storage bucket creation to Private in both API and Dashboard UI with an explicit warning when Public is toggled on.
+- **Defect 07**: Separated `safeProjectSql` (enabled by default, project-schema scoped, blocking `_msb_*`/cross-schema queries) from `trustedExecution` (disabled by default for arbitrary JS functions).
+- **Defect 08**: Replaced manual-only Realtime Inspector with automatic SSE (`/v1/realtime/stream`) + cursor-polling fallback (`/v1/realtime/messages?after=<seq>`), monotonic sequence cursors, presence endpoints, and truthful transport status badge.
+- **Defect 09**: Fixed `@stackwire/js` thenable `QueryBuilder` to cache its single execution promise (zero duplicate HTTP requests on `await`) and added Supabase compatibility mode (`{ data, error }`).
+- **Defect 10**: Built durable offline-first sync engine (`packages/sdk/src/offline.ts`) with IndexedDB + Memory adapters, restart persistence, server-side `x-idempotency-key`, `409 version_conflict` optimistic concurrency detection, manual conflict resolution, and `signOut()` local data wipe.
 
-## [0.4.0] — 2026-12-30
-- Added Authentication & OTP schema migrations: extended `_msb_users` (`phone`, `email_verified`, `phone_verified`, `is_disabled`, `last_login_at`, `provider`, `mfa_enabled`, `totp_secret`, `recovery_codes_hash`, `updated_at`) and created `_msb_auth_settings`, `_msb_otp_challenges`, `_msb_auth_sessions`, and `_msb_auth_logs`.
-- Added Email & SMS delivery adapters (`apps/api/src/utils/messaging.ts`): Resend, SendGrid, Twilio, MSG91 (with India DLT Sender/Template IDs), plus Mailgun/SES/SNS/SMTP interfaces returning `503 configuration_required` when production credentials are missing. Local `devInbox` is strictly disabled in production (`VERCEL` or `NODE_ENV=production`).
-- Added RFC 6238 TOTP MFA helper (`apps/api/src/utils/totp.ts`) with recovery code generation and hashing.
-- Added `/v1/auth/settings`, `/v1/auth/otp/request`, `/v1/auth/otp/resend`, `/v1/auth/otp/verify`, `/v1/auth/logout`, `/v1/auth/sessions`, `/v1/auth/sessions/:id`, `/v1/auth/sessions/revoke-all`, `/v1/auth/password`, `/v1/auth/users/:id/status`, `/v1/auth/invite`, `/v1/auth/mfa/totp/enroll`, `/v1/auth/mfa/totp/verify`, and `/v1/auth/logs`.
-- Hardened `requireUserJwt`, `POST /v1/auth/refresh`, `POST /v1/auth/reset-password`, and Google OAuth routes to enforce `is_disabled`, session revocation, and refresh token rotation.
-- Updated `@stackwire/js` SDK (`v0.4.0`) with `auth.signInWithOtp()`, `auth.verifyOtp()`, `auth.resend()`, `auth.signOut()`, `auth.getSession()`, `auth.refreshSession()`, `auth.updatePassword()`, and `setSession()`.
-- Added 10-tab `AuthConsole` component (`apps/web/src/components/AuthConsole.tsx`) wired to real backend endpoints: Users, Providers, Email Templates, SMS Templates, OTP Settings, Sessions, MFA, Security, Auth Logs, and Redirect URLs.
-- Added comprehensive `v0.4.0` Vitest suite (17/17 passing).
-
-## [0.3.2] — 2026-12-30
-- Fixed `GET /` on `stackwire-api` (`export default handler` in `apps/api/src/app.ts`) for Vercel Fastify runtime.
-- Added browser redirect from `https://stackwire-api.vercel.app/` to `https://stackwire-web.vercel.app`.
-- Verified Neon Postgres (`sin1`), CORS, and `/health` live.
-
-## [0.3.1] — 2026-12-30
-- Fixed automatic `updated_at = NOW()` on `PATCH /v1/rest/:table`.
-
-## [0.3.0] — 2026-12-30
-- Replaced JSON import attribute in `health.ts` (fixed Vercel `FUNCTION_INVOCATION_FAILED`).
-- Added Password Show/Hide (`Eye`/`EyeOff`) toggles, Forgot Password, Developer Email Confirmation, minimal signup, and `v0.3.0` version badge.
-- Added `UNLIMITED_DEMO_EMAILS` (`avitsolutionstech@gmail.com` → `custom` tier).
-- Migrated repository to `komlalabs-cell/stackwire` and Vercel to `komlalabs-1740s-projects`.
-
-## [0.2.0] — Earlier
-- Added 9 one-click blueprints (`lms`, `erp`, `store`, `chat`, `quiz`, `booking`, `crm`, `blog`, `restaurant`), MCP tools (`list_blueprints`, `apply_blueprint`), CodeMirror 6 SQL Editor, Policies (RLS) UI, Realtime inspector, daily backup snapshots + Restore, UTM social tracker, realistic hero photo, and security hardening.
+### Added
+- TOTP MFA enforcement on `/v1/auth/login` + `/v1/auth/mfa/challenge/verify` with single-use recovery codes.
+- SQL saved queries (`/v1/sql/saved`) and execution history (`/v1/sql/history`).
+- Native PostgreSQL RLS synchronization + `/v1/policies/:table/simulate`.
+- Schema tooling: `/v1/tables/:table/indexes`, `/v1/views`, `/v1/schema/erd`, `/v1/schema/types`.
+- Storage object move (`/v1/storage/buckets/:bucket/move`) and usage (`/v1/storage/usage`).
+- Backup SHA-256 integrity checksums and cross-project isolated restore (`/v1/platform/backups/:backupId/restore`).
+- Scoped AI/MCP tokens (`/v1/ai/tokens`, default `read_only`) and read-only MCP inspection tools.
+- 5 new blueprints (14 total): `clinic`, `inventory`, `community`, `field_service`, `events`.
+- Real monitoring metrics on `GET /v1/logs/stats` (P50/P95/P99 latency, error rate, active users, OTP, storage, backups).
+- Comprehensive regression suite `apps/api/src/v095-regressions.test.ts` (24/24 total API tests passing) and `.github/workflows/ci.yml`.

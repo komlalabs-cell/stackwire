@@ -28,7 +28,7 @@ export interface JwtPayload {
   email: string;
   role: string;
   sid?: string;
-  type: 'access' | 'refresh';
+  type: 'access' | 'refresh' | 'mfa_challenge';
 }
 
 export function signToken(

@@ -407,18 +407,41 @@ export function registerRestRoutes(
         conflictSql += ` WHERE ${tableIdent}.${quoteIdent(policy.ownerColumn, 'owner column')} = $${params.length}`;
       }
 
+      const idempotencyKey = String(request.headers['x-idempotency-key'] ?? '').trim().slice(0, 128);
+      if (idempotencyKey) {
+        const existingOp = await db.query<{ status_code: number; response_body: any }>(
+          `SELECT status_code, response_body FROM _msb_idempotency_keys WHERE project_id = $1 AND idempotency_key = $2 LIMIT 1`,
+          [projectId, idempotencyKey]
+        );
+        if (existingOp.rows[0]) {
+          return reply.code(existingOp.rows[0].status_code).send({
+            ...existingOp.rows[0].response_body,
+            idempotentReplay: true,
+          });
+        }
+      }
+
       const schemaIdent = quoteIdent(projectSchemaName(projectId), 'schema');
       const sql = `INSERT INTO ${schemaIdent}.${tableIdent} (${colIdents.join(', ')}) VALUES ${valueTuples.join(', ')}${conflictSql} RETURNING *`;
 
       try {
         const res = await db.query(sql, params);
+        const responsePayload = { data: readableRows(res.rows, policy, request) };
+        if (idempotencyKey) {
+          await db.query(
+            `INSERT INTO _msb_idempotency_keys (project_id, idempotency_key, method, path, status_code, response_body)
+             VALUES ($1, $2, 'POST', $3, 201, $4::jsonb)
+             ON CONFLICT (project_id, idempotency_key) DO NOTHING`,
+            [projectId, idempotencyKey, `/v1/rest/${table}`, JSON.stringify(responsePayload)]
+          ).catch(() => {});
+        }
         hub?.broadcast(projectId, `table:${table}`, {
           type: 'db_change',
           table,
           event: 'INSERT',
           data: res.rows,
         }, policy.selectRule !== 'public');
-        return reply.code(201).send({ data: readableRows(res.rows, policy, request) });
+        return reply.code(201).send(responsePayload);
       } catch (err: any) {
         if (err?.code === '42703') {
           return reply.code(400).send({ error: `Unknown column in insert payload: ${err.message}` });
@@ -499,6 +522,26 @@ export function registerRestRoutes(
       }
 
       const schemaIdent = quoteIdent(projectSchemaName(projectId), 'schema');
+      const expectedUpdatedAt = String(request.headers['x-expected-updated-at'] ?? '').trim();
+      if (expectedUpdatedAt) {
+        const checkWhere = buildWhereClause(query, 1, ownerFilter);
+        const currentRes = await db.query<Record<string, any>>(
+          `SELECT * FROM ${schemaIdent}.${tableIdent} ${checkWhere.sql} LIMIT 1`,
+          checkWhere.params
+        );
+        const currentRow = currentRes.rows[0];
+        if (currentRow && currentRow.updated_at) {
+          const serverTs = new Date(String(currentRow.updated_at)).toISOString();
+          const expectedTs = new Date(expectedUpdatedAt).toISOString();
+          if (serverTs !== expectedTs) {
+            return reply.code(409).send({
+              error: 'Record was modified on the server (version conflict)',
+              code: 'version_conflict',
+              serverRow: currentRow,
+            });
+          }
+        }
+      }
       if (!updateCols.includes('updated_at')) {
         const hasUpdatedAt = await db.query(
           `SELECT 1 FROM information_schema.columns

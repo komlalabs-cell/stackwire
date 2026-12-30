@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import type { DbClient } from '../db/client.js';
 import { projectSchemaName, quoteIdent } from '../utils/identifiers.js';
@@ -26,6 +26,10 @@ export async function exportProjectSnapshot(db: DbClient, projectId: string) {
     `SELECT slug, description, code, is_active FROM _msb_functions WHERE project_id = $1`,
     [projectId]
   );
+  const bucketsRes = await db.query(
+    `SELECT name, is_public FROM _msb_buckets WHERE project_id = $1`,
+    [projectId]
+  );
 
   const schemaIdent = quoteIdent(projectSchemaName(projectId), 'schema');
   const data: Record<string, unknown[]> = {};
@@ -35,14 +39,18 @@ export async function exportProjectSnapshot(db: DbClient, projectId: string) {
     data[t.name] = rowsRes.rows;
   }
 
-  return {
+  const payload = {
+    format: 'stackwire-json-snapshot-v1',
     exportedAt: new Date().toISOString(),
     project: projRes.rows[0],
     tables: tablesRes.rows,
     policies: policiesRes.rows,
     functions: functionsRes.rows,
+    buckets: bucketsRes.rows,
     data,
   };
+  const sha256 = createHash('sha256').update(JSON.stringify(payload.data)).digest('hex');
+  return { ...payload, integrity: { sha256, tableCount: tablesRes.rows.length } };
 }
 
 export async function saveProjectBackupSnapshot(
@@ -81,7 +89,73 @@ export async function saveProjectBackupSnapshot(
     [projectId]
   );
 
-  return inserted.rows[0];
+  return { ...inserted.rows[0], integrity: snapshot.integrity };
+}
+
+export async function restoreSnapshotIntoProject(
+  db: DbClient,
+  snapshot: any,
+  targetProjectId: string
+): Promise<{ restoredTables: number; restoredRows: number; restoredPolicies: number }> {
+  const schemaIdent = quoteIdent(projectSchemaName(targetProjectId), 'schema');
+  await db.exec(`CREATE SCHEMA IF NOT EXISTS ${schemaIdent}`);
+
+  let restoredTables = 0;
+  let restoredRows = 0;
+  let restoredPolicies = 0;
+
+  const tables = Array.isArray(snapshot.tables) ? snapshot.tables : [];
+  for (const t of tables) {
+    const tableIdent = quoteIdent(t.name, 'table name');
+    const cols: Array<{ name: string; type: string; nullable?: boolean; unique?: boolean }> =
+      Array.isArray(t.schema_def) ? t.schema_def : [];
+    const colDefs = [
+      'id UUID PRIMARY KEY',
+      ...cols
+        .filter((c) => c.name !== 'id' && c.name !== 'created_at' && c.name !== 'updated_at')
+        .map((c) => `${quoteIdent(c.name, 'column')} ${c.type || 'TEXT'}${c.nullable === false ? ' NOT NULL' : ''}`),
+      'created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()',
+      'updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()',
+    ];
+    await db.exec(`CREATE TABLE IF NOT EXISTS ${schemaIdent}.${tableIdent} (${colDefs.join(', ')})`);
+    await db.query(
+      `INSERT INTO _msb_tables (id, project_id, name, schema_def)
+       VALUES ($1, $2, $3, $4::jsonb)
+       ON CONFLICT (project_id, name) DO UPDATE SET schema_def = EXCLUDED.schema_def`,
+      [randomUUID(), targetProjectId, t.name, JSON.stringify(cols)]
+    );
+    restoredTables++;
+
+    const rows = Array.isArray(snapshot.data?.[t.name]) ? snapshot.data[t.name] : [];
+    for (const row of rows) {
+      const keys = Object.keys(row);
+      if (keys.length === 0) continue;
+      const colList = keys.map((k) => quoteIdent(k, 'column')).join(', ');
+      const placeholders = keys.map((_, i) => `$${i + 1}`).join(', ');
+      const values = keys.map((k) => row[k]);
+      await db.query(
+        `INSERT INTO ${schemaIdent}.${tableIdent} (${colList}) VALUES (${placeholders}) ON CONFLICT (id) DO NOTHING`,
+        values
+      );
+      restoredRows++;
+    }
+  }
+
+  const policies = Array.isArray(snapshot.policies) ? snapshot.policies : [];
+  for (const p of policies) {
+    await db.query(
+      `INSERT INTO _msb_policies (id, project_id, table_name, select_rule, insert_rule, update_rule, delete_rule, owner_column)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       ON CONFLICT (project_id, table_name) DO UPDATE SET
+         select_rule = EXCLUDED.select_rule, insert_rule = EXCLUDED.insert_rule,
+         update_rule = EXCLUDED.update_rule, delete_rule = EXCLUDED.delete_rule,
+         owner_column = EXCLUDED.owner_column`,
+      [randomUUID(), targetProjectId, p.table_name, p.select_rule, p.insert_rule, p.update_rule, p.delete_rule, p.owner_column]
+    );
+    restoredPolicies++;
+  }
+
+  return { restoredTables, restoredRows, restoredPolicies };
 }
 
 export function registerBackupRoutes(
@@ -99,6 +173,30 @@ export function registerBackupRoutes(
         return reply.code(404).send({ error: 'Project not found' });
       }
       return reply.send(snapshot);
+    }
+  );
+
+  // Restore a saved backup snapshot into a separate isolated target project
+  app.post(
+    '/v1/platform/backups/:backupId/restore',
+    { preHandler: requireAdminSecret },
+    async (request, reply) => {
+      const { backupId } = request.params as { backupId: string };
+      const { targetProjectId } = (request.body ?? {}) as { targetProjectId?: string };
+      const bRes = await db.query<{ project_id: string; snapshot: any }>(
+        `SELECT project_id, snapshot FROM _msb_backups WHERE id = $1 LIMIT 1`,
+        [backupId]
+      );
+      if (!bRes.rows[0]) {
+        return reply.code(404).send({ error: 'Backup snapshot not found' });
+      }
+      const destProjectId = targetProjectId || bRes.rows[0].project_id;
+      const projCheck = await db.query(`SELECT id FROM _msb_projects WHERE id = $1 LIMIT 1`, [destProjectId]);
+      if (!projCheck.rows[0]) {
+        return reply.code(404).send({ error: 'Target project not found' });
+      }
+      const report = await restoreSnapshotIntoProject(db, bRes.rows[0].snapshot, destProjectId);
+      return reply.send({ restored: true, backupId, targetProjectId: destProjectId, report });
     }
   );
 

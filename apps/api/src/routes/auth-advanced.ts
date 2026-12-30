@@ -3,12 +3,16 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { AppConfig } from '../config.js';
 import type { DbClient } from '../db/client.js';
-import { hashPassword, signToken, verifyPassword } from '../utils/crypto.js';
+import { hashPassword, signToken, verifyPassword, verifyToken } from '../utils/crypto.js';
+import {
+  DEFAULT_AUTH_SETTINGS,
+  enforceAuthProviderEnabled,
+  getProjectAuthSettings as loadProjectAuthSettings,
+  type AuthSettingsRow,
+} from '../utils/auth-providers.js';
 import {
   sendEmailMessage,
   sendSmsMessage,
-  type EmailProviderName,
-  type SmsProviderName,
 } from '../utils/messaging.js';
 import {
   buildTotpUri,
@@ -17,51 +21,7 @@ import {
   verifyTotpCode,
 } from '../utils/totp.js';
 
-interface AuthSettingsRow {
-  project_id: string;
-  otp_length: number;
-  otp_expiry_seconds: number;
-  otp_resend_cooldown_seconds: number;
-  otp_max_attempts: number;
-  otp_daily_limit: number;
-  email_provider: EmailProviderName;
-  sms_provider: SmsProviderName;
-  dlt_sender_id: string;
-  dlt_template_id: string;
-  email_template_subject: string;
-  email_template_body: string;
-  sms_template_body: string;
-  site_url: string;
-  redirect_urls: string[];
-  providers_enabled: Record<string, boolean>;
-}
-
-const DEFAULT_SETTINGS: Omit<AuthSettingsRow, 'project_id'> = {
-  otp_length: 6,
-  otp_expiry_seconds: 300,
-  otp_resend_cooldown_seconds: 60,
-  otp_max_attempts: 5,
-  otp_daily_limit: 500,
-  email_provider: 'resend',
-  sms_provider: 'twilio',
-  dlt_sender_id: '',
-  dlt_template_id: '',
-  email_template_subject: 'Your verification code',
-  email_template_body: 'Your verification code is {{code}}. It expires in {{minutes}} minutes.',
-  sms_template_body: 'Your verification code is {{code}}. Valid for {{minutes}} minutes.',
-  site_url: '',
-  redirect_urls: [],
-  providers_enabled: {
-    email: true,
-    email_otp: true,
-    sms_otp: false,
-    google: false,
-    github: false,
-    apple: false,
-    microsoft: false,
-    anonymous: false,
-  },
-};
+const DEFAULT_SETTINGS = DEFAULT_AUTH_SETTINGS;
 
 const otpRequestSchema = z.object({
   email: z.string().email().optional(),
@@ -188,12 +148,7 @@ export function registerAuthAdvancedRoutes(
   }
 ) {
   async function getProjectAuthSettings(projectId: string): Promise<AuthSettingsRow> {
-    const res = await db.query<AuthSettingsRow>(
-      `SELECT * FROM _msb_auth_settings WHERE project_id = $1 LIMIT 1`,
-      [projectId]
-    );
-    if (res.rows[0]) return res.rows[0];
-    return { project_id: projectId, ...DEFAULT_SETTINGS };
+    return loadProjectAuthSettings(db, projectId);
   }
 
   async function issueTrackedSession(user: {
@@ -304,7 +259,18 @@ export function registerAuthAdvancedRoutes(
     const channel: 'email' | 'sms' = parsed.data.phone ? 'sms' : 'email';
     const recipient = (parsed.data.phone ?? parsed.data.email ?? '').toLowerCase().trim();
     const purpose = parsed.data.purpose;
-    const settings = await getProjectAuthSettings(projectId);
+    const providerKey = channel === 'sms' ? 'sms_otp' : 'email_otp';
+    const settings = await enforceAuthProviderEnabled(db, projectId, providerKey, reply, async () => {
+      await recordAuthLog(db, {
+        projectId,
+        eventType: `otp_request_${channel}_blocked`,
+        recipient,
+        ipAddress: request.ip,
+        status: 'provider_disabled',
+        detail: `provider=${providerKey}`,
+      });
+    });
+    if (!settings) return;
 
     // Distributed Postgres daily spending / abuse limit per project
     const dailyRes = await db.query<{ c: number }>(
@@ -429,6 +395,9 @@ export function registerAuthAdvancedRoutes(
     const channel: 'email' | 'sms' = parsed.data.phone ? 'sms' : 'email';
     const recipient = (parsed.data.phone ?? parsed.data.email ?? '').toLowerCase().trim();
     const purpose = parsed.data.purpose;
+    const providerKey = channel === 'sms' ? 'sms_otp' : 'email_otp';
+    const allowed = await enforceAuthProviderEnabled(db, projectId, providerKey, reply);
+    if (!allowed) return;
 
     const challengeRes = await db.query<{
       id: string;
@@ -748,6 +717,182 @@ export function registerAuthAdvancedRoutes(
       ipAddress: request.ip,
     });
     return reply.send({ mfaEnabled: true });
+  });
+
+  // ---- Complete MFA Login Challenge (TOTP or single-use recovery code) ----
+  app.post('/v1/auth/mfa/challenge/verify', { preHandler: middleware.requireProjectKey }, async (request, reply) => {
+    const parsed = z
+      .object({ mfaChallengeToken: z.string().min(10), code: z.string().min(6).max(32) })
+      .safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'mfaChallengeToken and code are required' });
+    }
+    let decoded: any;
+    try {
+      decoded = verifyToken(parsed.data.mfaChallengeToken, config.jwtSecret);
+    } catch {
+      return reply.code(401).send({ error: 'Invalid or expired MFA challenge token' });
+    }
+    if (decoded.type !== 'mfa_challenge' || decoded.projectId !== request.project!.id) {
+      return reply.code(401).send({ error: 'Invalid MFA challenge token' });
+    }
+    const userRes = await db.query<any>(
+      `SELECT * FROM _msb_users WHERE id = $1 AND project_id = $2 LIMIT 1`,
+      [decoded.sub, request.project!.id]
+    );
+    const user = userRes.rows[0];
+    if (!user || user.is_disabled) {
+      return reply.code(403).send({ error: 'Account unavailable' });
+    }
+    let ok = false;
+    if (user.totp_secret && verifyTotpCode(user.totp_secret, parsed.data.code)) {
+      ok = true;
+    } else if (Array.isArray(user.recovery_codes_hash)) {
+      const codeHash = createHash('sha256').update(parsed.data.code.trim().toUpperCase()).digest('hex');
+      const idx = user.recovery_codes_hash.indexOf(codeHash);
+      if (idx >= 0) {
+        const remaining = user.recovery_codes_hash.filter((_: string, i: number) => i !== idx);
+        await db.query(`UPDATE _msb_users SET recovery_codes_hash = $1::jsonb, updated_at = NOW() WHERE id = $2`, [
+          JSON.stringify(remaining),
+          user.id,
+        ]);
+        ok = true;
+      }
+    }
+    if (!ok) {
+      await recordAuthLog(db, { projectId: request.project!.id, userId: user.id, eventType: 'mfa_challenge_failed', ipAddress: request.ip, status: 'invalid' });
+      return reply.code(401).send({ error: 'Invalid MFA code' });
+    }
+    const tokens = await issueTrackedSession(user, request.ip ?? '', String(request.headers['user-agent'] ?? ''));
+    await recordAuthLog(db, { projectId: request.project!.id, userId: user.id, eventType: 'mfa_challenge_verified', ipAddress: request.ip, status: 'ok' });
+    return reply.send({
+      verified: true,
+      user: {
+        id: user.id,
+        projectId: user.project_id,
+        email: user.email,
+        role: user.role,
+        mfaEnabled: Boolean(user.mfa_enabled),
+      },
+      ...tokens,
+    });
+  });
+
+  // ---- Anonymous Authentication ----
+  app.post('/v1/auth/anonymous', { preHandler: middleware.requireProjectKey }, async (request, reply) => {
+    const projectId = request.project!.id;
+    const allowed = await enforceAuthProviderEnabled(db, projectId, 'anonymous', reply);
+    if (!allowed) return;
+    const id = randomUUID();
+    const anonEmail = `anon-${id.slice(0, 12)}@anonymous.stackwire.local`;
+    const res = await db.query<any>(
+      `INSERT INTO _msb_users (id, project_id, email, password_hash, role, provider, metadata)
+       VALUES ($1, $2, $3, $4, 'authenticated', 'anonymous', '{"anonymous":true}'::jsonb)
+       RETURNING *`,
+      [id, projectId, anonEmail, hashPassword(randomBytes(24).toString('hex'))]
+    );
+    const user = res.rows[0];
+    const tokens = await issueTrackedSession(user, request.ip ?? '', String(request.headers['user-agent'] ?? ''));
+    await recordAuthLog(db, { projectId, userId: user.id, eventType: 'anonymous_signin', ipAddress: request.ip });
+    return reply.code(201).send({
+      user: { id: user.id, projectId: user.project_id, email: user.email, role: user.role, isAnonymous: true },
+      ...tokens,
+    });
+  });
+
+  // ---- Magic Link Authentication ----
+  app.post('/v1/auth/magic-link', { preHandler: middleware.requireProjectKey }, async (request, reply) => {
+    const parsed = z.object({ email: z.string().email(), redirectTo: z.string().max(300).optional() }).safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: 'Valid email is required' });
+    const projectId = request.project!.id;
+    const settings = await enforceAuthProviderEnabled(db, projectId, 'magic_link', reply);
+    if (!settings) return;
+
+    const email = parsed.data.email.toLowerCase().trim();
+    const rawToken = randomBytes(24).toString('base64url');
+    const tokenHash = createHash('sha256').update(rawToken).digest('hex');
+    const expiresAt = new Date(Date.now() + settings.otp_expiry_seconds * 1000).toISOString();
+
+    await db.query(
+      `INSERT INTO _msb_otp_challenges
+        (id, project_id, recipient, channel, purpose, code_hash, attempts, max_attempts, delivery_status, request_ip, expires_at)
+       VALUES ($1,$2,$3,'email','magic_link',$4,0,1,'sent',$5,$6)`,
+      [randomUUID(), projectId, email, tokenHash, request.ip ?? '', expiresAt]
+    );
+    const linkBase = (parsed.data.redirectTo || settings.site_url || 'https://stackwire-web.vercel.app').replace(/\/$/, '');
+    const delivery = await sendEmailMessage(
+      {
+        provider: settings.email_provider,
+        to: email,
+        subject: 'Your Magic Sign-In Link',
+        text: `Sign in using this one-time link: ${linkBase}?magic_token=${rawToken}`,
+      },
+      config.resendApiKey
+    );
+    await recordAuthLog(db, { projectId, eventType: 'magic_link_requested', recipient: email, ipAddress: request.ip, status: delivery.status });
+    return reply.code(delivery.status === 'configuration_required' ? 503 : 200).send({
+      sent: delivery.delivered,
+      deliveryStatus: delivery.status,
+      message: delivery.message,
+    });
+  });
+
+  app.post('/v1/auth/magic-link/verify', { preHandler: middleware.requireProjectKey }, async (request, reply) => {
+    const parsed = z.object({ email: z.string().email(), token: z.string().min(10) }).safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: 'email and token are required' });
+    const projectId = request.project!.id;
+    const allowed = await enforceAuthProviderEnabled(db, projectId, 'magic_link', reply);
+    if (!allowed) return;
+
+    const email = parsed.data.email.toLowerCase().trim();
+    const tokenHash = createHash('sha256').update(parsed.data.token).digest('hex');
+    const consumed = await db.query<{ id: string }>( 
+      `UPDATE _msb_otp_challenges
+       SET consumed_at = NOW(), attempts = attempts + 1
+       WHERE project_id = $1 AND recipient = $2 AND purpose = 'magic_link'
+         AND code_hash = $3 AND consumed_at IS NULL AND superseded_at IS NULL AND expires_at > NOW()
+       RETURNING id`,
+      [projectId, email, tokenHash]
+    );
+    if (!consumed.rows[0]) {
+      return reply.code(401).send({ error: 'Invalid, used, or expired magic link token' });
+    }
+    let userRes = await db.query<any>(`SELECT * FROM _msb_users WHERE project_id = $1 AND email = $2 LIMIT 1`, [projectId, email]);
+    let user = userRes.rows[0];
+    if (!user) {
+      const created = await db.query<any>(
+        `INSERT INTO _msb_users (id, project_id, email, password_hash, role, provider, email_verified)
+         VALUES ($1,$2,$3,$4,'authenticated','magic_link',TRUE) RETURNING *`,
+        [randomUUID(), projectId, email, hashPassword(randomBytes(24).toString('hex'))]
+      );
+      user = created.rows[0];
+    } else if (user.is_disabled) {
+      return reply.code(403).send({ error: 'Account has been disabled' });
+    }
+    const tokens = await issueTrackedSession(user, request.ip ?? '', String(request.headers['user-agent'] ?? ''));
+    return reply.send({ verified: true, user: { id: user.id, email: user.email, role: user.role }, ...tokens });
+  });
+
+  // ---- Provider Health & Test Delivery ----
+  app.post('/v1/auth/providers/test', { preHandler: middleware.requireServiceKey }, async (request, reply) => {
+    const parsed = z
+      .object({ channel: z.enum(['email', 'sms']), to: z.string().min(3) })
+      .safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: 'channel (email|sms) and to are required' });
+    const settings = await getProjectAuthSettings(request.project!.id);
+    const delivery = parsed.data.channel === 'email'
+      ? await sendEmailMessage(
+          { provider: settings.email_provider, to: parsed.data.to, subject: 'Stackwire Provider Test', text: 'Stackwire email provider test successful.' },
+          config.resendApiKey
+        )
+      : await sendSmsMessage({
+          provider: settings.sms_provider,
+          to: parsed.data.to,
+          text: 'Stackwire SMS provider test successful.',
+          dltSenderId: settings.dlt_sender_id,
+          dltTemplateId: settings.dlt_template_id,
+        });
+    return reply.code(delivery.status === 'configuration_required' ? 503 : 200).send({ delivery });
   });
 
   // ---- Auth Audit Logs ----

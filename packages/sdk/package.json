@@ -1,10 +1,11 @@
 {
   "name": "@stackwire/js",
-  "version": "0.4.0",
-  "description": "Official Stackwire Cloud SDK — PostgreSQL REST, Auth, Storage, Realtime, Edge Functions & WebRTC Calls.",
+  "version": "0.9.5",
+  "description": "Official Stackwire Cloud SDK — PostgreSQL REST, Auth/OTP/MFA, Storage, Distributed Realtime (WS/SSE), Offline-First Sync, and Supabase Compatibility Mode.",
   "license": "MIT",
   "type": "module",
-  "main": "./dist/index.js",
+  "main": "./dist/cjs/index.cjs",
+  "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
@@ -13,7 +14,8 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "import": "./dist/index.js",
+      "require": "./dist/cjs/index.cjs"
     }
   },
   "keywords": [
@@ -21,21 +23,18 @@
     "baas",
     "postgres",
     "auth",
+    "otp",
     "storage",
     "realtime",
+    "offline-first",
     "mcp",
     "sdk"
   ],
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/seansap-oss/SyncStack.git",
-    "directory": "packages/sdk"
-  },
   "publishConfig": {
     "access": "public"
   },
   "scripts": {
-    "build": "tsc"
+    "build": "tsc && tsc -p tsconfig.cjs.json && node -e \"const fs=require('fs'); for (const f of ['index','offline']) { const p='dist/cjs/'+f+'.js'; if (fs.existsSync(p)) { let s=fs.readFileSync(p,'utf8').replace(/\\.\\/offline\\.js/g,'./offline.cjs'); fs.writeFileSync('dist/cjs/'+f+'.cjs', s); fs.unlinkSync(p); } }\""
   },
   "devDependencies": {
     "typescript": "^5.8.2"

@@ -3,7 +3,11 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { AppConfig } from '../config.js';
 import type { DbClient } from '../db/client.js';
+import { enforceAuthProviderEnabled, type AuthProviderKey } from '../utils/auth-providers.js';
 import { hashPassword, signToken, verifyPassword, verifyToken } from '../utils/crypto.js';
+import { getCanonicalApiUrl } from '../utils/release.js';
+import { verifyTotpCode } from '../utils/totp.js';
+import { recordAuthLog } from './auth-advanced.js';
 
 interface UserRow {
   id: string;
@@ -19,6 +23,8 @@ interface UserRow {
   last_login_at?: string | null;
   provider?: string;
   mfa_enabled?: boolean;
+  totp_secret?: string;
+  recovery_codes_hash?: string[];
   created_at: string;
 }
 
@@ -32,6 +38,8 @@ const signupSchema = z.object({
 const loginSchema = z.object({
   email: z.string().email(),
   password: z.string().min(1),
+  totpCode: z.string().min(6).max(20).optional(),
+  recoveryCode: z.string().min(6).max(32).optional(),
 });
 
 const refreshSchema = z.object({
@@ -115,6 +123,11 @@ export function registerAuthRoutes(
       }
 
       const projectId = request.project!.id;
+      const enabled = await enforceAuthProviderEnabled(db, projectId, 'email', reply, async () => {
+        await recordAuthLog(db, { projectId, eventType: 'signup_blocked', ipAddress: request.ip, status: 'provider_disabled', detail: 'provider=email' });
+      });
+      if (!enabled) return;
+
       const email = parsed.data.email.toLowerCase().trim();
       const role =
         request.keyRole === 'service' && parsed.data.role ? parsed.data.role : 'authenticated';
@@ -152,6 +165,11 @@ export function registerAuthRoutes(
       }
 
       const projectId = request.project!.id;
+      const enabled = await enforceAuthProviderEnabled(db, projectId, 'email', reply, async () => {
+        await recordAuthLog(db, { projectId, eventType: 'login_blocked', ipAddress: request.ip, status: 'provider_disabled', detail: 'provider=email' });
+      });
+      if (!enabled) return;
+
       const email = parsed.data.email.toLowerCase().trim();
 
       const res = await db.query<UserRow>(
@@ -166,6 +184,44 @@ export function registerAuthRoutes(
       }
       if (user.is_disabled) {
         return reply.code(403).send({ error: 'Account has been disabled' });
+      }
+
+      if (user.mfa_enabled) {
+        let mfaPassed = false;
+        if (parsed.data.totpCode && user.totp_secret && verifyTotpCode(user.totp_secret, parsed.data.totpCode)) {
+          mfaPassed = true;
+        } else if (parsed.data.recoveryCode && Array.isArray(user.recovery_codes_hash)) {
+          const codeHash = createHash('sha256').update(parsed.data.recoveryCode.trim().toUpperCase()).digest('hex');
+          const idx = user.recovery_codes_hash.indexOf(codeHash);
+          if (idx >= 0) {
+            const remaining = user.recovery_codes_hash.filter((_, i) => i !== idx);
+            await db.query(`UPDATE _msb_users SET recovery_codes_hash = $1::jsonb, updated_at = NOW() WHERE id = $2`, [
+              JSON.stringify(remaining),
+              user.id,
+            ]);
+            mfaPassed = true;
+          }
+        }
+        if (!mfaPassed) {
+          const mfaChallengeToken = signToken(
+            { sub: user.id, projectId: user.project_id, email: user.email, role: user.role, type: 'mfa_challenge' },
+            config.jwtSecret,
+            '5m'
+          );
+          await recordAuthLog(db, {
+            projectId,
+            userId: user.id,
+            eventType: 'mfa_challenge_issued',
+            recipient: email,
+            ipAddress: request.ip,
+          });
+          return reply.send({
+            mfaRequired: true,
+            mfaChallengeToken,
+            factors: ['totp', 'recovery_code'],
+            user: sanitizeUser(user),
+          });
+        }
       }
 
       const tokens = await issueTokens(user, config.jwtSecret, db);
@@ -347,14 +403,25 @@ export function registerAuthRoutes(
   // Google OAuth 2.0: Redirect + Callback + Direct ID Token Sign-In
   app.get('/v1/auth/google', async (request, reply) => {
     const query = (request.query ?? {}) as { apiKey?: string; redirectTo?: string };
+    if (query.apiKey) {
+      const projRes = await db.query<{ id: string }>(
+        `SELECT id FROM _msb_projects WHERE anon_key = $1 OR service_key = $1 LIMIT 1`,
+        [query.apiKey]
+      );
+      if (!projRes.rows[0]) {
+        return reply.code(401).send({ error: 'Invalid project API key' });
+      }
+      const allowed = await enforceAuthProviderEnabled(db, projRes.rows[0].id, 'google', reply);
+      if (!allowed) return;
+    }
     const sRes = await db.query<{ google_client_id: string }>(
       `SELECT google_client_id FROM _msb_site_settings WHERE id = 1`
     );
     const clientId = process.env.GOOGLE_CLIENT_ID || sRes.rows[0]?.google_client_id || '';
     if (!clientId) {
-      return reply.code(400).send({ error: 'Google OAuth Client ID is not configured' });
+      return reply.code(503).send({ error: 'Google OAuth Client ID is not configured', code: 'configuration_required' });
     }
-    const callbackUrl = `${request.protocol}://${request.hostname}/v1/auth/google/callback`;
+    const callbackUrl = `${getCanonicalApiUrl(request)}/v1/auth/google/callback`;
     const state = Buffer.from(
       JSON.stringify({ apiKey: query.apiKey ?? '', redirectTo: query.redirectTo ?? '' })
     ).toString('base64url');
@@ -389,6 +456,8 @@ export function registerAuthRoutes(
     if (!project) {
       return reply.code(401).send({ error: 'Invalid project API key in OAuth state' });
     }
+    const allowed = await enforceAuthProviderEnabled(db, project.id, 'google', reply);
+    if (!allowed) return;
 
     const sRes = await db.query<{ google_client_id: string; google_client_secret: string }>(
       `SELECT google_client_id, google_client_secret FROM _msb_site_settings WHERE id = 1`
@@ -396,7 +465,7 @@ export function registerAuthRoutes(
     const clientId = process.env.GOOGLE_CLIENT_ID || sRes.rows[0]?.google_client_id || '';
     const clientSecret =
       process.env.GOOGLE_CLIENT_SECRET || sRes.rows[0]?.google_client_secret || '';
-    const callbackUrl = `${request.protocol}://${request.hostname}/v1/auth/google/callback`;
+    const callbackUrl = `${getCanonicalApiUrl(request)}/v1/auth/google/callback`;
 
     const tokenResp = await fetch('https://oauth2.googleapis.com/token', {
       method: 'POST',
@@ -466,10 +535,74 @@ export function registerAuthRoutes(
     return reply.send({ user: sanitizeUser(user), ...tokens });
   });
 
+  // Generic OAuth provider entrypoint enforcing per-project provider toggles for GitHub, Apple, Microsoft
+  app.get('/v1/auth/oauth/:provider', async (request, reply) => {
+    const { provider } = request.params as { provider: string };
+    const allowedProviders: AuthProviderKey[] = ['google', 'github', 'apple', 'microsoft'];
+    if (!allowedProviders.includes(provider as AuthProviderKey)) {
+      return reply.code(400).send({ error: `Unsupported OAuth provider "${provider}"` });
+    }
+    const query = (request.query ?? {}) as { apiKey?: string; redirectTo?: string };
+    if (!query.apiKey) {
+      return reply.code(401).send({ error: 'apiKey query parameter is required' });
+    }
+    const projRes = await db.query<{ id: string }>(
+      `SELECT id FROM _msb_projects WHERE anon_key = $1 OR service_key = $1 LIMIT 1`,
+      [query.apiKey]
+    );
+    if (!projRes.rows[0]) {
+      return reply.code(401).send({ error: 'Invalid project API key' });
+    }
+    const allowed = await enforceAuthProviderEnabled(db, projRes.rows[0].id, provider as AuthProviderKey, reply);
+    if (!allowed) return;
+
+    if (provider === 'google') {
+      const target = `${getCanonicalApiUrl(request)}/v1/auth/google?apiKey=${encodeURIComponent(query.apiKey)}&redirectTo=${encodeURIComponent(query.redirectTo ?? '')}`;
+      return reply.redirect(target);
+    }
+
+    const envMap: Record<string, { id?: string; authUrl: string; scope: string }> = {
+      github: {
+        id: process.env.GITHUB_CLIENT_ID,
+        authUrl: 'https://github.com/login/oauth/authorize',
+        scope: 'read:user user:email',
+      },
+      apple: {
+        id: process.env.APPLE_CLIENT_ID,
+        authUrl: 'https://appleid.apple.com/auth/authorize',
+        scope: 'name email',
+      },
+      microsoft: {
+        id: process.env.MICROSOFT_CLIENT_ID,
+        authUrl: 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize',
+        scope: 'openid email profile',
+      },
+    };
+    const cfg = envMap[provider];
+    if (!cfg?.id) {
+      return reply.code(503).send({
+        error: `OAuth provider "${provider}" credentials are not configured on this server`,
+        code: 'configuration_required',
+        provider,
+      });
+    }
+    const callbackUrl = `${getCanonicalApiUrl(request)}/v1/auth/oauth/${provider}/callback`;
+    const state = Buffer.from(JSON.stringify({ apiKey: query.apiKey, redirectTo: query.redirectTo ?? '' })).toString('base64url');
+    const url = new URL(cfg.authUrl);
+    url.searchParams.set('client_id', cfg.id);
+    url.searchParams.set('redirect_uri', callbackUrl);
+    url.searchParams.set('response_type', 'code');
+    url.searchParams.set('scope', cfg.scope);
+    url.searchParams.set('state', state);
+    return reply.redirect(url.toString());
+  });
+
   app.post(
     '/v1/auth/google/token',
     { preHandler: middleware.requireProjectKey },
     async (request, reply) => {
+      const allowed = await enforceAuthProviderEnabled(db, request.project!.id, 'google', reply);
+      if (!allowed) return;
       const { idToken } = (request.body ?? {}) as { idToken?: string };
       if (!idToken) {
         return reply.code(400).send({ error: 'idToken is required' });

@@ -1,38 +1,22 @@
-# Stackwire — Test Report
+# Stackwire Cloud — Test Report (v0.9.5)
 
-## v0.4.0 — Authentication, OTP, Sessions, TOTP MFA & Auth Logs (2026-12-30)
-- `npm run build:api` (`tsc`): **PASS**
-- `npm run test:api` (Vitest + PGlite in-memory Postgres): **17 / 17 PASS**
-  - Includes full `v0.4.0` Auth & OTP lifecycle test covering:
-    - Per-project auth settings `PUT`/`GET /v1/auth/settings` (DLT sender/template IDs, OTP limits, redirect URLs, provider toggles)
-    - Email OTP request via local `devInbox` (zero plaintext OTP in API responses)
-    - Resend cooldown enforcement (`429`)
-    - Invalid OTP rejection (`401`)
-    - Valid Email OTP verification creating verified user + tracked session
-    - Single-use OTP replay rejection (`400`)
-    - SMS OTP request via local `devInbox`
-    - Max-attempts lockout (`429`) after 3 invalid attempts
-    - TOTP MFA enrollment (8 recovery codes + `otpauth://` URI), invalid reject (`401`), valid RFC 6238 code verify (`200`)
-    - Refresh token rotation & replay rejection (`401`)
-    - Session listing (`GET /v1/auth/sessions`)
-    - Disabling user (`PATCH /v1/auth/users/:id/status`) immediately blocking `/v1/auth/me` (`403`)
-    - Auth audit logs (`GET /v1/auth/logs`) recording events with zero plaintext OTP leakage
-    - User invite (`POST /v1/auth/invite`)
-- `npm run build:sdk` (`tsc` for `@stackwire/js@0.4.0`): **PASS**
-- `npm run build:web` (`next build` Next.js 15.5.29): **PASS**
-- **Untested / Blocked by external configuration:**
-  - Live email OTP delivery via Resend/SendGrid/Mailgun/SES/SMTP (`RESEND_API_KEY` / `SENDGRID_API_KEY` not configured on Vercel)
-  - Live SMS OTP delivery via Twilio/MSG91/SNS (`TWILIO_*` / `MSG91_*` not configured on Vercel)
-  - Live Google OAuth callback (`GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` not configured)
-  - End-to-end Playwright browser run against deployed UI
+## Executed Builds
+1. `npm run build:sdk` (`@stackwire/js@0.9.5`): **PASS** — TypeScript ESM + CJS build and `.d.ts` generation succeeded with 0 errors.
+2. `npm run build:api` (`@mysuperbase/api@0.9.5`): **PASS** — TypeScript compilation succeeded with 0 errors.
+3. `npm run build:web` (`@mysuperbase/web@0.9.5`): **PASS** — Next.js 15.5.29 production build succeeded for all 5 routes (`/`, `/_not-found`, `/classifieds/[key]`, `/dashboard`, `/studio`).
 
-## Baseline (v0.3.2 — Verified 2026-12-30)
-- `npm run build:api`: **PASS**
-- `npm run test:api`: **16 / 16 PASS**
-- `npm run build:web`: **PASS**
-- Live probes:
-  - `GET https://stackwire-api.vercel.app/` → **200 OK** (redirects HTML browsers to `stackwire-web.vercel.app`)
-  - `GET https://stackwire-api.vercel.app/health` → **200 OK** (`version: "0.3.2"`, `build: "6db430534578"`)
-  - `GET https://stackwire-web.vercel.app/` → **200 OK**
-  - `GET https://stackwire-web.vercel.app/dashboard` → **200 OK**
-  - `OPTIONS https://stackwire-api.vercel.app/v1/dev/signup` (`Origin: https://stackwire-web.vercel.app`) → **204 No Content**
+## Automated Vitest Suite (`npm run test:api`)
+- **Result**: **24 / 24 PASSED** (2 test files, 0 failed, 0 skipped)
+- `src/app.test.ts`: **17 / 17 PASSED** (full v0.1–v0.4 baseline preserved)
+- `src/v095-regressions.test.ts`: **7 / 7 PASSED**:
+  1. Defect 01: Disabled auth providers (`email_otp`, `sms_otp`, `magic_link`, `anonymous`, `google`, `github`, `email`) strictly return `403` (`provider_disabled`) with zero `devInbox` delivery; re-enabling restores functionality.
+  2. TOTP MFA login enforcement: `/v1/auth/login` returns `mfaRequired: true` + `mfaChallengeToken` without `accessToken`; `/v1/auth/mfa/challenge/verify` accepts TOTP and single-use recovery code, and rejects replayed recovery code (`401`).
+  3. Defects 03, 04, 05: `/health`, `/llms.txt`, `/v1/mcp/manifest`, `/.well-known/ai-plugin.json`, and `/v1/openapi.json` return version `0.9.5`, canonical HTTPS URLs even behind `x-forwarded-proto: http`, and complete OpenAPI 3.0.3 paths.
+  4. Defect 07 & Part 7: Safe project-scoped SQL works by default (`trustedExecution: false`), blocks `_msb_projects` (`403`), keeps arbitrary JS functions blocked (`503`), and verifies saved queries, SQL history, indexes, ERD, TypeScript type generation, and RLS simulation.
+  5. Defect 06, Part 8 & 10: Private bucket default (`isPublic: false`), storage upload/move/usage, realtime cursor replay (`?after=<seq>`) and presence, backup SHA-256 integrity checksum, and isolated cross-project restore.
+  6. Parts 12, 13, 14: Scoped `read_only` AI token allows `inspect_schema_erd` and blocks `create_table` (`-32603`), `GET /v1/blueprints` returns >=14 blueprints, and `GET /v1/logs/stats` returns real P50/P95/P99 latency metrics.
+  7. Defects 09 & 10: `@stackwire/js` awaited query executes **exactly 1** HTTP request, Supabase compatibility mode returns `{ data, error }`, offline writes queue and persist across a simulated restart (new client instance + shared adapter), sync idempotently on reconnect, surface `409` version conflicts without silent overwrite, support manual resolution, and wipe offline state on `signOut()`.
+
+## SDK Packaging Verification
+- `npm pack` in `packages/sdk`: **PASS** (`stackwire-js-0.9.5.tgz`, 20.6 kB, 8 files: `README.md`, `package.json`, `dist/index.js`, `dist/index.d.ts`, `dist/offline.js`, `dist/offline.d.ts`, `dist/cjs/index.cjs`, `dist/cjs/offline.cjs`).
+- Isolated temp app install (`npm install --offline stackwire-js-0.9.5.tgz`): **PASS** (`ESM_OK` and `CJS_OK` verified).

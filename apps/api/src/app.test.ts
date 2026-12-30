@@ -39,7 +39,7 @@ describe('My Super Base Phase 1 & 2 API', () => {
 
   it('disables arbitrary execution through both the API and MCP unless the operator opts in', async () => {
     const guarded = await buildApp({ inMemoryDb: true, logger: false,
-      config: loadConfig({ adminSecret, jwtSecret, storageDir, trustedExecution: false, databaseUrl: undefined, s3Bucket: undefined }) });
+      config: loadConfig({ adminSecret, jwtSecret, storageDir, trustedExecution: false, safeProjectSql: false, databaseUrl: undefined, s3Bucket: undefined }) });
     try {
       const project = await guarded.app.inject({ method: 'POST', url: '/v1/platform/projects',
         headers: { 'x-admin-secret': adminSecret }, payload: { name: 'Guarded execution' } });

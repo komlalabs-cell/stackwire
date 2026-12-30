@@ -12,7 +12,16 @@ const messageSchema = z.object({
   event: z.string().min(1).max(100).default('message'),
   payload: z.unknown().default({}),
 });
-const historySchema = z.object({ channel: channelSchema, limit: z.coerce.number().int().min(1).max(200).default(50) });
+const historySchema = z.object({
+  channel: channelSchema,
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+  after: z.coerce.number().int().min(0).optional(),
+});
+const presenceSchema = z.object({
+  channel: channelSchema,
+  clientId: z.string().trim().min(1).max(120),
+  state: z.record(z.unknown()).default({}),
+});
 
 export interface SocketLike {
   readyState: number;
@@ -50,6 +59,10 @@ export class RealtimeHub {
           payload?: unknown;
         };
 
+        if (msg.type === 'ping') {
+          socket.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
+          return;
+        }
         if (typeof msg.channel !== 'string' || msg.channel.startsWith(privatePrefix)) return;
         if (msg.type === 'subscribe' && msg.channel) {
           entry.channels.add(msg.channel);
@@ -85,6 +98,13 @@ export class RealtimeHub {
         client.socket.send(serialized);
       }
     }
+  }
+
+  getActiveClientCount(projectId?: string): number {
+    if (!projectId) return this.clients.size;
+    let count = 0;
+    for (const c of this.clients) if (c.projectId === projectId) count++;
+    return count;
   }
 }
 
@@ -124,6 +144,7 @@ export function registerRealtimeRoutes(
     socket.send(
       JSON.stringify({
         type: 'connected',
+        transport: 'websocket',
         projectId: res.rows[0].id,
         channels,
       })
@@ -168,7 +189,7 @@ export function registerRealtimeRoutes(
     return reply.code(201).send({ room: { id: roomId, channel: `${privatePrefix}${roomId}` } });
   });
 
-  // HTTP Realtime Publish (works on both VPS and Serverless hosts like Vercel!)
+  // Distributed HTTP Realtime Publish (persisted to Postgres outbox + local WS broadcast)
   app.post(
     '/v1/realtime/publish',
     { preHandler: requireProjectKey },
@@ -183,47 +204,178 @@ export function registerRealtimeRoutes(
       }
       const senderId = request.authUser?.id ?? 'anonymous';
 
-      const res = await db.query(
+      const res = await db.query<{
+        id: string;
+        seq: string | number;
+        channel: string;
+        event: string;
+        sender_id: string;
+        payload: unknown;
+        created_at: string;
+      }>(
         `INSERT INTO _msb_realtime_messages (id, project_id, channel, event, sender_id, payload)
          VALUES ($1, $2, $3, $4, $5, $6::jsonb)
-         RETURNING id, channel, event, sender_id, payload, created_at`,
+         RETURNING id, seq, channel, event, sender_id, payload, created_at`,
         [id, projectId, channel, event, senderId, JSON.stringify(payload)]
       );
+      const msg = res.rows[0];
 
       hub.broadcast(projectId, channel, {
         type: 'broadcast',
-        id,
+        id: msg.id,
+        seq: Number(msg.seq),
         channel,
         event,
         senderId,
         payload,
+        created_at: msg.created_at,
       });
 
-      return reply.code(201).send({ message: res.rows[0] });
+      return reply.code(201).send({
+        message: { ...msg, seq: Number(msg.seq) },
+        cursor: Number(msg.seq),
+      });
     }
   );
 
+  // Cursor-based message fetch & missed-event replay across instances
   app.get(
     '/v1/realtime/messages',
     { preHandler: requireProjectKey },
     async (request, reply) => {
       const parsed = historySchema.safeParse(request.query);
       if (!parsed.success) return reply.code(400).send({ error: 'Invalid channel or message limit' });
-      const { channel, limit } = parsed.data;
+      const { channel, limit, after } = parsed.data;
       if (!(await canAccessRoom(request.project!.id, channel, request.authUser?.id))) {
         return reply.code(403).send({ error: 'Private room membership required' });
       }
-      const res = await db.query(
-        `SELECT id, channel, event, sender_id, payload, created_at
-         FROM _msb_realtime_messages
-         WHERE project_id = $1 AND channel = $2
-         ORDER BY created_at DESC, id DESC
-         LIMIT $3`,
-        [request.project!.id, channel, limit]
-      );
-      return reply.send({ messages: res.rows.reverse() });
+
+      let rows: Array<any>;
+      if (after !== undefined) {
+        const res = await db.query(
+          `SELECT id, seq, channel, event, sender_id, payload, created_at
+           FROM _msb_realtime_messages
+           WHERE project_id = $1 AND channel = $2 AND seq > $3
+           ORDER BY seq ASC
+           LIMIT $4`,
+          [request.project!.id, channel, after, limit]
+        );
+        rows = res.rows.map((r: any) => ({ ...r, seq: Number(r.seq) }));
+      } else {
+        const res = await db.query(
+          `SELECT id, seq, channel, event, sender_id, payload, created_at
+           FROM _msb_realtime_messages
+           WHERE project_id = $1 AND channel = $2
+           ORDER BY seq DESC
+           LIMIT $3`,
+          [request.project!.id, channel, limit]
+        );
+        rows = res.rows.reverse().map((r: any) => ({ ...r, seq: Number(r.seq) }));
+      }
+
+      const nextCursor = rows.length > 0 ? rows[rows.length - 1].seq : (after ?? 0);
+      return reply.send({ messages: rows, nextCursor });
     }
   );
+
+  // Server-Sent Events (SSE) Distributed Stream (works across Vercel/serverless instances via DB outbox cursor)
+  app.get('/v1/realtime/stream', async (request, reply) => {
+    const query = (request.query ?? {}) as {
+      apiKey?: string;
+      channel?: string;
+      after?: string;
+      maxDurationMs?: string;
+    };
+    const apiKey =
+      query.apiKey ??
+      (request.headers['x-api-key'] as string | undefined) ??
+      (request.headers['apikey'] as string | undefined);
+    const channel = (query.channel ?? '').trim();
+    if (!apiKey || !channel) {
+      return reply.code(400).send({ error: 'apiKey and channel query parameters are required' });
+    }
+    if (channel.startsWith(privatePrefix)) {
+      return reply.code(403).send({ error: 'Use authenticated polling for private rooms' });
+    }
+
+    const projRes = await db.query<{ id: string }>(
+      `SELECT id FROM _msb_projects WHERE anon_key = $1 OR service_key = $1 LIMIT 1`,
+      [apiKey]
+    );
+    const project = projRes.rows[0];
+    if (!project) return reply.code(401).send({ error: 'Invalid apiKey' });
+
+    const lastEventId = Number(request.headers['last-event-id'] ?? query.after ?? 0);
+    let cursor = Number.isFinite(lastEventId) && lastEventId > 0 ? lastEventId : 0;
+    const maxDurationMs = Math.min(Math.max(Number(query.maxDurationMs ?? 25000), 1000), 55000);
+
+    reply.raw.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'Access-Control-Allow-Origin': '*',
+    });
+    reply.raw.write(`event: connected\ndata: ${JSON.stringify({ transport: 'sse', channel, cursor })}\n\n`);
+
+    let closed = false;
+    const startedAt = Date.now();
+    request.raw.on('close', () => {
+      closed = true;
+    });
+
+    while (!closed && Date.now() - startedAt < maxDurationMs) {
+      const res = await db.query<any>(
+        `SELECT id, seq, channel, event, sender_id, payload, created_at
+         FROM _msb_realtime_messages
+         WHERE project_id = $1 AND channel = $2 AND seq > $3
+         ORDER BY seq ASC
+         LIMIT 50`,
+        [project.id, channel, cursor]
+      );
+      for (const r of res.rows) {
+        const seqNum = Number(r.seq);
+        cursor = Math.max(cursor, seqNum);
+        const msg = { ...r, seq: seqNum };
+        reply.raw.write(`id: ${seqNum}\nevent: message\ndata: ${JSON.stringify(msg)}\n\n`);
+      }
+      if (closed) break;
+      reply.raw.write(`: heartbeat ${Date.now()}\n\n`);
+      await new Promise((resolve) => setTimeout(resolve, 600));
+    }
+    if (!closed) {
+      reply.raw.write(`event: reconnect\ndata: ${JSON.stringify({ cursor })}\n\n`);
+      reply.raw.end();
+    }
+    return reply;
+  });
+
+  // Distributed Presence (Online Status & Typing Indicators across instances)
+  app.post('/v1/realtime/presence', { preHandler: requireProjectKey }, async (request, reply) => {
+    const parsed = presenceSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: 'channel and clientId required' });
+    const { channel, clientId, state } = parsed.data;
+    await db.query(
+      `INSERT INTO _msb_realtime_presence (project_id, channel, client_id, user_id, state, last_seen_at)
+       VALUES ($1, $2, $3, $4, $5::jsonb, NOW())
+       ON CONFLICT (project_id, channel, client_id)
+       DO UPDATE SET state = EXCLUDED.state, user_id = EXCLUDED.user_id, last_seen_at = NOW()`,
+      [request.project!.id, channel, clientId, request.authUser?.id ?? '', JSON.stringify(state)]
+    );
+    return reply.send({ ok: true, channel, clientId });
+  });
+
+  app.get('/v1/realtime/presence', { preHandler: requireProjectKey }, async (request, reply) => {
+    const { channel = '' } = (request.query ?? {}) as { channel?: string };
+    if (!channel) return reply.code(400).send({ error: 'channel is required' });
+    const res = await db.query(
+      `SELECT client_id, user_id, state, last_seen_at
+       FROM _msb_realtime_presence
+       WHERE project_id = $1 AND channel = $2 AND last_seen_at > NOW() - INTERVAL '60 seconds'
+       ORDER BY last_seen_at DESC`,
+      [request.project!.id, channel]
+    );
+    return reply.send({ channel, presence: res.rows });
+  });
 
   // WebRTC Call Rooms & Signaling
   app.post(
@@ -251,33 +403,25 @@ export function registerRealtimeRoutes(
     { preHandler: requireProjectKey },
     async (request, reply) => {
       const { room } = request.params as { room: string };
-      const { signalType, targetUserId = '', data = {} } = (request.body ?? {}) as {
+      const { signalType, data, targetUserId = '' } = (request.body ?? {}) as {
         signalType?: string;
-        targetUserId?: string;
         data?: unknown;
+        targetUserId?: string;
       };
       if (!signalType) {
-        return reply.code(400).send({ error: 'signalType is required' });
+        return reply.code(400).send({ error: 'signalType is required (offer, answer, ice-candidate, hangup)' });
       }
       const channel = `call:${room}`;
-      const id = randomUUID();
       const senderId = request.authUser?.id ?? 'anonymous';
-      const payload = { signalType, targetUserId, data };
-
-      await db.query(
-        `INSERT INTO _msb_realtime_messages (id, project_id, channel, event, sender_id, payload)
-         VALUES ($1, $2, $3, 'webrtc_signal', $4, $5::jsonb)`,
-        [id, request.project!.id, channel, senderId, JSON.stringify(payload)]
-      );
-
       hub.broadcast(request.project!.id, channel, {
-        type: 'webrtc_signal',
+        type: 'call_signal',
         room,
+        signalType,
         senderId,
-        ...payload,
+        targetUserId,
+        data,
       });
-
-      return reply.send({ sent: true, channel });
+      return reply.send({ sent: true, room, signalType });
     }
   );
 }

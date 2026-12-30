@@ -9,6 +9,7 @@ export interface AppConfig {
   jwtSecret: string;
   adminSecret: string;
   trustedExecution: boolean;
+  safeProjectSql: boolean;
   s3Endpoint: string | undefined;
   s3Region: string;
   s3Bucket: string | undefined;
@@ -28,6 +29,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     jwtSecret: process.env.JWT_SECRET ?? 'dev-jwt-secret-change-in-production',
     adminSecret: process.env.ADMIN_SECRET ?? 'dev-admin-secret-change-in-production',
     trustedExecution: process.env.STACKWIRE_TRUSTED_EXECUTION === 'true',
+    safeProjectSql: process.env.STACKWIRE_PROJECT_SQL_ENABLED !== 'false',
     s3Endpoint: process.env.S3_ENDPOINT || process.env.AWS_ENDPOINT_URL_S3 || undefined,
     s3Region: process.env.S3_REGION ?? process.env.AWS_REGION ?? 'auto',
     s3Bucket: process.env.S3_BUCKET || undefined,

@@ -303,4 +303,150 @@ export function registerTableRoutes(
       return reply.send({ deleted: table });
     }
   );
+
+  // ---- Database Indexes ----
+  app.get('/v1/tables/:table/indexes', { preHandler: requireServiceKey }, async (request, reply) => {
+    const { table } = request.params as { table: string };
+    const schemaName = projectSchemaName(request.project!.id);
+    const res = await db.query(
+      `SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = $1 AND tablename = $2 ORDER BY indexname ASC`,
+      [schemaName, table]
+    );
+    return reply.send({ table, indexes: res.rows });
+  });
+
+  app.post('/v1/tables/:table/indexes', { preHandler: requireServiceKey }, async (request, reply) => {
+    const { table } = request.params as { table: string };
+    const parsed = z
+      .object({
+        name: z.string().min(1).max(63).optional(),
+        columns: z.array(z.string().min(1).max(63)).min(1).max(8),
+        unique: z.boolean().optional().default(false),
+      })
+      .safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: 'columns array required' });
+
+    const schemaIdent = quoteIdent(projectSchemaName(request.project!.id), 'schema');
+    const tableIdent = quoteIdent(table, 'table name');
+    const colIdents = parsed.data.columns.map((c) => quoteIdent(c, 'column name'));
+    const idxName = parsed.data.name ?? `idx_${table}_${parsed.data.columns.join('_')}`.slice(0, 60);
+    const idxIdent = quoteIdent(idxName, 'index name');
+    await db.exec(
+      `CREATE ${parsed.data.unique ? 'UNIQUE ' : ''}INDEX IF NOT EXISTS ${idxIdent} ON ${schemaIdent}.${tableIdent} (${colIdents.join(', ')})`
+    );
+    return reply.code(201).send({ index: { name: idxName, table, columns: parsed.data.columns, unique: parsed.data.unique } });
+  });
+
+  // ---- Database Views ----
+  app.get('/v1/views', { preHandler: requireServiceKey }, async (request, reply) => {
+    const schemaName = projectSchemaName(request.project!.id);
+    const res = await db.query(
+      `SELECT table_name AS name, view_definition AS definition
+       FROM information_schema.views
+       WHERE table_schema = $1
+       ORDER BY table_name ASC`,
+      [schemaName]
+    );
+    return reply.send({ views: res.rows });
+  });
+
+  app.post('/v1/views', { preHandler: requireServiceKey }, async (request, reply) => {
+    const parsed = z
+      .object({ name: z.string().min(1).max(63), query: z.string().min(6).max(10000) })
+      .safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: 'View name and SELECT query required' });
+    if (!/^\s*select\b/i.test(parsed.data.query) || /_msb_|proj_/i.test(parsed.data.query)) {
+      return reply.code(403).send({ error: 'Views must be SELECT queries within the current project schema' });
+    }
+    const schemaIdent = quoteIdent(projectSchemaName(request.project!.id), 'schema');
+    const viewIdent = quoteIdent(parsed.data.name, 'view name');
+    await db.transaction(async (tx) => {
+      await tx.exec(`SET LOCAL search_path TO ${schemaIdent}`);
+      await tx.exec(`CREATE OR REPLACE VIEW ${schemaIdent}.${viewIdent} AS ${parsed.data.query}`);
+    });
+    return reply.code(201).send({ view: { name: parsed.data.name } });
+  });
+
+  // ---- Visual ERD Metadata (Tables, Columns, Foreign Keys, Indexes, RLS) ----
+  app.get('/v1/schema/erd', { preHandler: requireServiceKey }, async (request, reply) => {
+    const schemaName = projectSchemaName(request.project!.id);
+    const [tablesRes, colsRes, fksRes, idxRes, rlsRes] = await Promise.all([
+      db.query<{ name: string; schema_def: unknown }>(`SELECT name, schema_def FROM _msb_tables WHERE project_id = $1 ORDER BY name ASC`, [request.project!.id]),
+      db.query<{ table_name: string; column_name: string; data_type: string; is_nullable: string }>(
+        `SELECT table_name, column_name, data_type, is_nullable
+         FROM information_schema.columns WHERE table_schema = $1 ORDER BY table_name, ordinal_position`,
+        [schemaName]
+      ),
+      db.query<{ source_table: string; source_column: string; target_table: string; target_column: string }>(
+        `SELECT kcu.table_name AS source_table, kcu.column_name AS source_column,
+                ccu.table_name AS target_table, ccu.column_name AS target_column
+         FROM information_schema.table_constraints tc
+         JOIN information_schema.key_column_usage kcu
+           ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+         JOIN information_schema.constraint_column_usage ccu
+           ON ccu.constraint_name = tc.constraint_name AND ccu.table_schema = tc.table_schema
+         WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = $1`,
+        [schemaName]
+      ),
+      db.query<{ tablename: string; indexname: string }>(
+        `SELECT tablename, indexname FROM pg_indexes WHERE schemaname = $1`,
+        [schemaName]
+      ),
+      db.query<{ relname: string; relrowsecurity: boolean }>(
+        `SELECT c.relname, c.relrowsecurity
+         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = $1 AND c.relkind = 'r'`,
+        [schemaName]
+      ),
+    ]);
+
+    const rlsMap = new Map(rlsRes.rows.map((r) => [r.relname, Boolean(r.relrowsecurity)]));
+    const tables = tablesRes.rows.map((t) => ({
+      name: t.name,
+      rlsEnabled: rlsMap.get(t.name) ?? false,
+      columns: colsRes.rows
+        .filter((c) => c.table_name === t.name)
+        .map((c) => ({ name: c.column_name, type: c.data_type, nullable: c.is_nullable === 'YES' })),
+      indexes: idxRes.rows.filter((i) => i.tablename === t.name).map((i) => i.indexname),
+    }));
+
+    return reply.send({ schema: schemaName, tables, relationships: fksRes.rows });
+  });
+
+  // ---- Automatic TypeScript Type Generation ----
+  app.get('/v1/schema/types', { preHandler: requireServiceKey }, async (request, reply) => {
+    const schemaName = projectSchemaName(request.project!.id);
+    const colsRes = await db.query<{ table_name: string; column_name: string; data_type: string; is_nullable: string }>(
+      `SELECT table_name, column_name, data_type, is_nullable
+       FROM information_schema.columns WHERE table_schema = $1 ORDER BY table_name, ordinal_position`,
+      [schemaName]
+    );
+    const mapPgType = (dt: string): string => {
+      if (dt.includes('int') || dt === 'numeric' || dt === 'double precision' || dt === 'real') return 'number';
+      if (dt === 'boolean') return 'boolean';
+      if (dt === 'json' || dt === 'jsonb') return 'Record<string, unknown>';
+      return 'string';
+    };
+    const grouped = new Map<string, Array<{ name: string; ts: string; nullable: boolean }>>();
+    for (const row of colsRes.rows) {
+      if (!grouped.has(row.table_name)) grouped.set(row.table_name, []);
+      grouped.get(row.table_name)!.push({
+        name: row.column_name,
+        ts: mapPgType(row.data_type),
+        nullable: row.is_nullable === 'YES',
+      });
+    }
+    const lines = ['// Auto-generated by Stackwire Cloud', 'export interface Database {', '  public: {', '    Tables: {'];
+    for (const [table, cols] of grouped) {
+      lines.push(`      ${table}: {`);
+      lines.push('        Row: {');
+      for (const c of cols) {
+        lines.push(`          ${c.name}: ${c.ts}${c.nullable ? ' | null' : ''};`);
+      }
+      lines.push('        };');
+      lines.push('      };');
+    }
+    lines.push('    };', '  };', '}');
+    return reply.send({ typescript: lines.join('\n'), tableCount: grouped.size });
+  });
 }

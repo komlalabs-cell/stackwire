@@ -1,6 +1,6 @@
 import type { FastifyRequest } from 'fastify';
 
-export const STACKWIRE_VERSION = '1.0.0';
+export const STACKWIRE_VERSION = '1.1.0';
 export const OPENAPI_SPEC_VERSION = '3.0.3';
 export const MCP_PROTOCOL_VERSION = '2024-11-05';
 export const MCP_MANIFEST_SCHEMA_VERSION = '1.0';
@@ -42,6 +42,7 @@ export function getCanonicalApiUrl(request?: FastifyRequest): string {
     }
   }
 
+  if (process.env.VERCEL || process.env.NODE_ENV==='production') return DEFAULT_PUBLIC_API_URL;
   if (request) {
     const rawHost =
       (request.headers['x-forwarded-host'] as string | undefined)?.split(',')[0]?.trim() ||

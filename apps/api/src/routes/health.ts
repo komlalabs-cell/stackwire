@@ -12,7 +12,13 @@ import {
 
 export const APP_VERSION = STACKWIRE_VERSION;
 
-export function registerHealthRoutes(app: FastifyInstance, db: DbClient) {
+export function registerHealthRoutes(app: FastifyInstance, db: DbClient, requireAdmin: (req:any,rep:any)=>Promise<unknown>) {
+  app.get('/v1/platform/readiness',{preHandler:requireAdmin},async (_req,reply)=>{
+    const start=performance.now();
+    await db.query('SELECT 1');
+    return reply.send({databaseMs:Math.round(performance.now()-start),pool:db.poolStats?.()??null,
+      uptimeSeconds:Math.floor(process.uptime()),schedulerConfigured:Boolean(process.env.CRON_SECRET)});
+  });
   app.get('/', async (request, reply) => {
     const accept = String(request.headers.accept ?? '');
     const webUrl = getCanonicalWebUrl();
@@ -40,7 +46,10 @@ export function registerHealthRoutes(app: FastifyInstance, db: DbClient) {
   });
 
   app.get('/health', async (request, reply) => {
+    const started=performance.now();
     await db.query('SELECT 1');
+    reply.header('Cache-Control','no-store');
+    reply.header('Server-Timing','db;dur='+(performance.now()-started).toFixed(1));
     return reply.send({
       status: 'ok',
       service: 'stackwire-api',
@@ -56,3 +65,4 @@ export function registerHealthRoutes(app: FastifyInstance, db: DbClient) {
     });
   });
 }
+

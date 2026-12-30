@@ -115,7 +115,7 @@ export class IndexedDbOfflineAdapter implements OfflineStorageAdapter {
   }
 }
 
-function makeOpId(): string {
+export function makeOpId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID();
   }
@@ -176,6 +176,8 @@ export class OfflineManager {
     this.online = isOnline;
     this.emit();
   }
+
+  generation() { return this.epoch; }
 
   isEnabled(): boolean {
     return this.enabled;
@@ -263,13 +265,13 @@ export class OfflineManager {
     }
   }
 
-  async enqueue(op: Omit<OfflineOperation, 'id' | 'createdAt' | 'attempts' | 'status'>): Promise<OfflineOperation> {
+  async enqueue(op: Omit<OfflineOperation, 'id' | 'createdAt' | 'attempts' | 'status'>, id=makeOpId()): Promise<OfflineOperation> {
     if (this.queue.length >= this.maxQueueSize) {
       throw new Error(`Offline queue limit (${this.maxQueueSize}) reached`);
     }
     const entry: OfflineOperation = {
       ...op,
-      id: makeOpId(),
+      id,
       createdAt: new Date().toISOString(),
       attempts: 0,
       status: 'pending',

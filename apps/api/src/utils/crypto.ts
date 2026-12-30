@@ -40,5 +40,6 @@ export function signToken(
 }
 
 export function verifyToken(token: string, secret: string): JwtPayload {
-  return jwt.verify(token, secret) as JwtPayload;
+  return jwt.verify(token, secret, {algorithms:['HS256']}) as JwtPayload;
 }
+

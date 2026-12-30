@@ -1,3 +1,4 @@
+import { allowedDestination, verifiedGoogleIdentity, consumeRecovery } from '../utils/login-security.js';
 import { profiles } from '../middleware/session.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
@@ -191,16 +192,7 @@ export function registerAuthRoutes(
         if (parsed.data.totpCode && user.totp_secret && verifyTotpCode(user.totp_secret, parsed.data.totpCode)) {
           mfaPassed = true;
         } else if (parsed.data.recoveryCode && Array.isArray(user.recovery_codes_hash)) {
-          const codeHash = createHash('sha256').update(parsed.data.recoveryCode.trim().toUpperCase()).digest('hex');
-          const idx = user.recovery_codes_hash.indexOf(codeHash);
-          if (idx >= 0) {
-            const remaining = user.recovery_codes_hash.filter((_, i) => i !== idx);
-            await db.query(`UPDATE _msb_users SET recovery_codes_hash = $1::jsonb, updated_at = NOW() WHERE id = $2`, [
-              JSON.stringify(remaining),
-              user.id,
-            ]);
-            mfaPassed = true;
-          }
+          mfaPassed = await consumeRecovery(db,user.id,parsed.data.recoveryCode);
         }
         if (!mfaPassed) {
           const mfaChallengeToken = signToken(
@@ -327,7 +319,8 @@ export function registerAuthRoutes(
     { preHandler: middleware.requireProjectKey },
     async (request, reply) => {
       const { email } = (request.body ?? {}) as { email?: string };
-      if (!email) {
+      if (!await enforceAuthProviderEnabled(db,request.project!.id,'email',reply)) return;
+      if (typeof email!=='string' || !email || email.length>320) {
         return reply.code(400).send({ error: 'email is required' });
       }
       const normalized = email.toLowerCase().trim();
@@ -339,6 +332,7 @@ export function registerAuthRoutes(
         return reply.send({ sent: true });
       }
 
+      if (!config.resendApiKey && request.keyRole !== 'service') return reply.send({sent:true});
       const rawToken = randomBytes(24).toString('base64url');
       const tokenHash = createHash('sha256').update(rawToken).digest('hex');
       const expiresAt = new Date(Date.now() + 3600 * 1000).toISOString();
@@ -351,7 +345,7 @@ export function registerAuthRoutes(
 
       if (config.resendApiKey) {
         await fetch('https://api.resend.com/emails', {
-          method: 'POST',
+          method: 'POST', signal: AbortSignal.timeout(8000), redirect:'error',
           headers: {
             Authorization: `Bearer ${config.resendApiKey}`,
             'Content-Type': 'application/json',
@@ -367,7 +361,7 @@ export function registerAuthRoutes(
 
       return reply.send({
         sent: true,
-        ...(request.keyRole === 'service' || !config.resendApiKey ? { resetToken: rawToken } : {}),
+        ...(request.keyRole === 'service' ? { resetToken: rawToken } : {}),
       });
     }
   );
@@ -380,31 +374,29 @@ export function registerAuthRoutes(
         token?: string;
         newPassword?: string;
       };
-      if (!token || !newPassword || newPassword.length < 6) {
-        return reply.code(400).send({ error: 'Valid token and newPassword (min 6 chars) required' });
+      if (!await enforceAuthProviderEnabled(db,request.project!.id,'email',reply)) return;
+      if (typeof token!=='string' || !token || typeof newPassword!=='string' || newPassword.length<6 || newPassword.length>128) {
+        return reply.code(400).send({error:'Valid token and password (6–128 characters) required'});
       }
-      const tokenHash = createHash('sha256').update(token).digest('hex');
-      const tokRes = await db.query<{ id: string; user_id: string; expires_at: string }>(
-        `SELECT id, user_id, expires_at FROM _msb_auth_tokens
-         WHERE project_id = $1 AND token_hash = $2 AND token_type = 'password_reset'
-         ORDER BY created_at DESC LIMIT 1`,
-        [request.project!.id, tokenHash]
-      );
-      const tok = tokRes.rows[0];
-      if (!tok || new Date(tok.expires_at).getTime() < Date.now()) {
-        return reply.code(400).send({ error: 'Invalid or expired reset token' });
-      }
-
-      const newHash = hashPassword(newPassword);
-      await db.query(`UPDATE _msb_users SET password_hash = $1, active_session_id = '', updated_at = NOW() WHERE id = $2`, [
-        newHash,
-        tok.user_id,
-      ]);
-      await db.query(
-        `UPDATE _msb_auth_sessions SET revoked_at = NOW() WHERE project_id = $1 AND user_id = $2 AND revoked_at IS NULL`,
-        [request.project!.id, tok.user_id]
-      );
-      await db.query(`DELETE FROM _msb_auth_tokens WHERE id = $1`, [tok.id]);
+      const projectId=request.project!.id;
+      const digest=createHash('sha256').update(token).digest('hex');
+      const reset=await db.transaction(async tx=>{
+        const user=(await tx.query<{id:string}>(`
+          SELECT id FROM _msb_users WHERE project_id=$1 AND NOT is_disabled AND id IN
+          (SELECT user_id FROM _msb_auth_tokens WHERE project_id=$1 AND token_hash=$2
+          AND token_type='password_reset' AND expires_at>NOW()) FOR UPDATE`,[projectId,digest])).rows[0];
+        if (!user) return false;
+        const consumed=await tx.query(`DELETE FROM _msb_auth_tokens WHERE project_id=$1 AND user_id=$2
+          AND token_type='password_reset' AND token_hash=$3 AND expires_at>clock_timestamp() RETURNING id`,
+          [projectId,user.id,digest]);
+        if (!consumed.rows.length) return false;
+        await tx.query("DELETE FROM _msb_auth_tokens WHERE user_id=$1 AND token_type='password_reset'",[user.id]);
+        await tx.query("UPDATE _msb_users SET password_hash=$1,active_session_id='',updated_at=NOW() WHERE id=$2",
+          [hashPassword(newPassword),user.id]);
+        await tx.query('UPDATE _msb_auth_sessions SET revoked_at=NOW() WHERE user_id=$1 AND revoked_at IS NULL',[user.id]);
+        return true;
+      });
+      if (!reset) return reply.code(400).send({error:'Invalid or expired reset token'});
       return reply.send({ reset: true });
     }
   );
@@ -412,17 +404,12 @@ export function registerAuthRoutes(
   // Google OAuth 2.0: Redirect + Callback + Direct ID Token Sign-In
   app.get('/v1/auth/google', async (request, reply) => {
     const query = (request.query ?? {}) as { apiKey?: string; redirectTo?: string };
-    if (query.apiKey) {
-      const projRes = await db.query<{ id: string }>(
-        `SELECT id FROM _msb_projects WHERE anon_key = $1 OR service_key = $1 LIMIT 1`,
-        [query.apiKey]
-      );
-      if (!projRes.rows[0]) {
-        return reply.code(401).send({ error: 'Invalid project API key' });
-      }
-      const allowed = await enforceAuthProviderEnabled(db, projRes.rows[0].id, 'google', reply);
-      if (!allowed) return;
-    }
+    const project=(await db.query<{id:string}>('SELECT id FROM _msb_projects WHERE anon_key=$1',[query.apiKey ?? ''])).rows[0];
+    if (!project) return reply.code(401).send({error:'Project anonymous key required'});
+    const settings=await enforceAuthProviderEnabled(db,project.id,'google',reply);
+    if (!settings) return;
+    if (query.redirectTo && !allowedDestination(settings,query.redirectTo))
+      return reply.code(400).send({error:'Register the exact HTTPS redirect URL first'});
     const sRes = await db.query<{ google_client_id: string }>(
       `SELECT google_client_id FROM _msb_site_settings WHERE id = 1`
     );
@@ -431,9 +418,13 @@ export function registerAuthRoutes(
       return reply.code(503).send({ error: 'Google OAuth Client ID is not configured', code: 'configuration_required' });
     }
     const callbackUrl = `${getCanonicalApiUrl(request)}/v1/auth/google/callback`;
-    const state = Buffer.from(
-      JSON.stringify({ apiKey: query.apiKey ?? '', redirectTo: query.redirectTo ?? '' })
-    ).toString('base64url');
+    const state=randomBytes(32).toString('base64url');
+    const browser=randomBytes(32).toString('base64url');
+    const digest=createHash('sha256').update(state+':'+browser).digest('hex');
+    await db.query('DELETE FROM _msb_login_states WHERE expires_at<NOW()');
+    await db.query('INSERT INTO _msb_login_states(digest,project_id,destination) VALUES ($1,$2,$3)',
+      [digest,project.id,query.redirectTo || '']);
+    reply.header('Set-Cookie','__Host-sw_login='+browser+'; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=300');
 
     const url = new URL('https://accounts.google.com/o/oauth2/v2/auth');
     url.searchParams.set('client_id', clientId);
@@ -450,24 +441,18 @@ export function registerAuthRoutes(
       return reply.code(400).send({ error: 'Missing Google OAuth authorization code' });
     }
 
-    let parsedState: { apiKey?: string; redirectTo?: string } = {};
-    try {
-      parsedState = JSON.parse(Buffer.from(state, 'base64url').toString('utf8'));
-    } catch {
-      return reply.code(400).send({ error: 'Invalid OAuth state' });
-    }
-
-    const projRes = await db.query<{ id: string }>(
-      `SELECT id FROM _msb_projects WHERE anon_key = $1 OR service_key = $1 LIMIT 1`,
-      [parsedState.apiKey ?? '']
-    );
-    const project = projRes.rows[0];
-    if (!project) {
-      return reply.code(401).send({ error: 'Invalid project API key in OAuth state' });
-    }
+    const browser=request.headers.cookie?.match(/(?:^|; *)__Host-sw_login=([A-Za-z0-9_-]{43})(?:;|$)/)?.[1];
+    if (!browser || typeof state!=='string' || state.length!==43)
+      return reply.code(400).send({error:'Invalid OAuth state'});
+    const digest=createHash('sha256').update(state+':'+browser).digest('hex');
+    const project=(await db.query<{id:string;destination:string}>(
+      'DELETE FROM _msb_login_states WHERE digest=$1 AND expires_at>NOW() RETURNING project_id AS id,destination',[digest])).rows[0];
+    if (!project) return reply.code(400).send({error:'Invalid or expired OAuth state'});
+    reply.header('Set-Cookie','__Host-sw_login=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0');
     const allowed = await enforceAuthProviderEnabled(db, project.id, 'google', reply);
     if (!allowed) return;
-
+    if (project.destination && !allowedDestination(allowed,project.destination))
+      return reply.code(400).send({error:'Redirect is no longer registered'});
     const sRes = await db.query<{ google_client_id: string; google_client_secret: string }>(
       `SELECT google_client_id, google_client_secret FROM _msb_site_settings WHERE id = 1`
     );
@@ -504,8 +489,8 @@ export function registerAuthRoutes(
       name?: string;
       picture?: string;
     };
-    if (!profile.email) {
-      return reply.code(400).send({ error: 'Google account did not return an email' });
+    if (!profile.email || !verifiedGoogleIdentity(profile,clientId)) {
+      return reply.code(401).send({error:'Google identity could not be confirmed'});
     }
 
     const email = profile.email.toLowerCase().trim();
@@ -534,11 +519,12 @@ export function registerAuthRoutes(
       return reply.code(403).send({ error: 'Account has been disabled' });
     }
 
+    if (user.mfa_enabled) return reply.send({mfaRequired:true,factors:['totp','recovery_code'],
+      mfaChallengeToken:signToken({sub:user.id,projectId:user.project_id,email:user.email,role:user.role,type:'mfa_challenge'},config.jwtSecret,'5m')});
     const tokens = await issueTokens(user, config.jwtSecret, db);
-    if (parsedState.redirectTo) {
-      const dest = new URL(parsedState.redirectTo);
-      dest.searchParams.set('accessToken', tokens.accessToken);
-      dest.searchParams.set('refreshToken', tokens.refreshToken);
+    if (project.destination) {
+      const dest = new URL(project.destination);
+      dest.hash = new URLSearchParams({accessToken:tokens.accessToken,refreshToken:tokens.refreshToken}).toString();
       return reply.redirect(dest.toString());
     }
     return reply.send({ user: sanitizeUser(user), ...tokens });
@@ -556,7 +542,7 @@ export function registerAuthRoutes(
       return reply.code(401).send({ error: 'apiKey query parameter is required' });
     }
     const projRes = await db.query<{ id: string }>(
-      `SELECT id FROM _msb_projects WHERE anon_key = $1 OR service_key = $1 LIMIT 1`,
+      `SELECT id FROM _msb_projects WHERE anon_key = $1 LIMIT 1`,
       [query.apiKey]
     );
     if (!projRes.rows[0]) {
@@ -627,8 +613,10 @@ export function registerAuthRoutes(
         name?: string;
         picture?: string;
       };
-      if (!profile.email) {
-        return reply.code(400).send({ error: 'Google token missing email' });
+      const clientId=process.env.GOOGLE_CLIENT_ID || (await db.query<{google_client_id:string}>(
+        'SELECT google_client_id FROM _msb_site_settings WHERE id=1')).rows[0]?.google_client_id || '';
+      if (!profile.email || !verifiedGoogleIdentity(profile,clientId)) {
+        return reply.code(401).send({error:'Google identity could not be confirmed'});
       }
       const email = profile.email.toLowerCase().trim();
       const existing = await db.query<UserRow>(
@@ -653,7 +641,9 @@ export function registerAuthRoutes(
       } else if (user.is_disabled) {
         return reply.code(403).send({ error: 'Account has been disabled' });
       }
-      const tokens = await issueTokens(user, config.jwtSecret, db);
+      if (user.mfa_enabled) return reply.send({mfaRequired:true,factors:['totp','recovery_code'],
+      mfaChallengeToken:signToken({sub:user.id,projectId:user.project_id,email:user.email,role:user.role,type:'mfa_challenge'},config.jwtSecret,'5m')});
+    const tokens = await issueTokens(user, config.jwtSecret, db);
       return reply.send({ user: sanitizeUser(user), ...tokens });
     }
   );

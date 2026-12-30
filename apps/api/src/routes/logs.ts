@@ -14,7 +14,7 @@ export function registerLogRoutes(
     db.query(
       `INSERT INTO _msb_logs (id, project_id, method, path, status_code, duration_ms)
        VALUES ($1, $2, $3, $4, $5, $6)`,
-      [randomUUID(), projectId, request.method, request.url.split('?')[0], reply.statusCode, durationMs]
+      [randomUUID(), projectId, request.method, request.routeOptions.url || 'unmatched', reply.statusCode, durationMs]
     ).catch(() => {});
   });
 
@@ -33,7 +33,7 @@ export function registerLogRoutes(
   app.get('/v1/logs/stats', { preHandler: requireServiceKey }, async (request, reply) => {
     const projectId = request.project!.id;
     reply.header('Cache-Control','private, no-store');
-    const [logsRes, slowRes, usersRes, otpRes, storageRes, backupRes] = await Promise.all([
+    const [logsRes, slowRes, usersRes, otpRes, storageRes, backupRes, usageRes] = await Promise.all([
       db.query<{total:number;failed:number;avg_ms:number;p50:number;p95:number;p99:number}>(
         `SELECT COUNT(*)::integer AS total, COUNT(*) FILTER (WHERE status_code>=400)::integer AS failed,
           COALESCE(ROUND(AVG(duration_ms)),0)::integer AS avg_ms,
@@ -64,17 +64,33 @@ export function registerLogRoutes(
          FROM _msb_objects WHERE project_id = $1`,
         [projectId]
       ),
-      db.query<{ count: number; latest: string | null }>(
-        `SELECT COUNT(*)::int AS count, MAX(created_at) AS latest
+      db.query<{ count: number; latest: string | null;state:string;bytes:string }>(
+        `SELECT COUNT(*)::int AS count, MAX(created_at) AS latest,
+         (array_agg(archive_state ORDER BY created_at DESC))[1] AS state, COALESCE(sum(size_bytes),0) AS bytes
          FROM _msb_backups WHERE project_id = $1`,
         [projectId]
       ),
+      db.query<{sms:number;wa:number;failures:number}>(`
+        SELECT count(*) FILTER(WHERE transport IN ('msg91','twilio') AND delivery_status='sent')::int sms,
+          count(*) FILTER(WHERE transport='whatsapp' AND delivery_status='sent')::int wa,
+          count(*) FILTER(WHERE delivery_status IN ('failed','configuration_required'))::int failures
+        FROM _msb_otp_challenges WHERE project_id=$1 AND created_at>NOW()-interval '24 hours'`,[projectId]),
     ]);
 
     const { total:totalRequests, failed:failedRequests, avg_ms:avgLatencyMs, p50, p95, p99 } = logsRes.rows[0];
     const slowRequests=slowRes.rows;
 
+    const usedBytes=Number(storageRes.rows[0]?.bytes??0);
+    const backup=backupRes.rows[0];
+    const messages=usageRes.rows[0];
+    const rates=['COST_SMS_INR','COST_WHATSAPP_INR','COST_STORAGE_GIB_MONTH_INR','COST_REQUEST_1K_INR']
+      .map(key=>process.env[key]?.trim()?Number(process.env[key]):NaN);
+    const dailyEstimateInr=rates.every(n=>Number.isFinite(n)&&n>=0)
+      ? Number((rates[0]*messages.sms+rates[1]*messages.wa+
+        rates[2]*(usedBytes+Number(backup.bytes))/1073741824/30+rates[3]*totalRequests/1000).toFixed(2)) : null;
     return reply.send({
+      operations:{messages,usedBytes,dailyEstimateInr,backupBytes:Number(backup.bytes),
+        archive:backup.state??'none',lastSnapshot:backup.latest,scheduled:Boolean(process.env.CRON_SECRET)},
       window: '24h',
       requests: {
         total: totalRequests,

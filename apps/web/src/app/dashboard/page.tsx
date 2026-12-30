@@ -271,7 +271,9 @@ export default function DeveloperDashboardPage() {
   const [renameValue, setRenameValue] = useState('');
   const [deleteConfirm, setDeleteConfirm] = useState('');
 
-  type ApiHealth = {total:number;failed:number;avgLatencyMs:number;p50LatencyMs:number;p95LatencyMs:number;p99LatencyMs:number;successRate:number};
+  type Operations = {messages:{sms:number;wa:number;failures:number};usedBytes:number;backupBytes:number;
+    dailyEstimateInr:number|null;archive:string;lastSnapshot:string|null;scheduled:boolean};
+  type ApiHealth = {operations?:Operations;total:number;failed:number;avgLatencyMs:number;p50LatencyMs:number;p95LatencyMs:number;p99LatencyMs:number;successRate:number};
   const [health,setHealth]=useState<ApiHealth|null>(null);
   const [refreshHealth,setRefreshHealth]=useState(0);
   const [healthError,setHealthError]=useState(false);
@@ -280,8 +282,8 @@ export default function DeveloperDashboardPage() {
     setHealth(null);
     setHealthError(false);
     if(tab!=='billing'||!activeProj)return;
-    apiFetch<{requests:ApiHealth}>('/v1/logs/stats',{apiKey:activeProj.serviceKey})
-      .then(value=>{if(active)setHealth(value.requests)})
+    apiFetch<{requests:ApiHealth;operations?:Operations}>('/v1/logs/stats',{apiKey:activeProj.serviceKey})
+      .then(value=>{if(active)setHealth({...value.requests,operations:value.operations})})
       .catch(()=>{if(active)setHealthError(true)});
     return ()=>{active=false};
   },[activeProj,tab,refreshHealth]);
@@ -2788,6 +2790,29 @@ Use @stackwire/js: createClient('${API_BASE}', '${activeProj.anonKey}').`}
                             <div className={`mt-1 text-xl font-bold ${t.heading}`}>{avgMs} ms</div>
                           </div>
                         </div>
+                        {health.operations && <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
+                          <div className={`rounded-lg border p-3 space-y-2 ${t.subcard}`}>
+                            <div className={t.muted}>Phone OTP · Accepted</div>
+                            <strong>{health.operations.messages.sms} SMS · {health.operations.messages.wa} WhatsApp</strong>
+                            <p className={t.muted}>{health.operations.messages.failures} failed OTP requests across all channels</p>
+                          </div>
+                          <div className={`rounded-lg border p-3 space-y-2 ${t.subcard}`}>
+                            <div className={t.muted}>Current storage</div>
+                            <strong>{(health.operations.usedBytes/1048576).toFixed(2)} MiB files</strong>
+                            <p className={t.muted}>{(health.operations.backupBytes/1048576).toFixed(2)} MiB snapshots</p>
+                          </div>
+                          <div className={`rounded-lg border p-3 space-y-2 ${t.subcard}`}>
+                            <div className={t.muted}>Latest snapshot</div>
+                            <strong>{health.operations.lastSnapshot ? new Date(health.operations.lastSnapshot).toLocaleString() : 'No snapshots'}</strong>
+                            <p className={t.muted}>Off-site copy · {health.operations.archive}</p>
+                            {!health.operations.scheduled && <p className="text-amber-500">Scheduler key missing</p>}
+                          </div>
+                          <div className={`rounded-lg border p-3 space-y-2 ${t.subcard}`}>
+                            <div className={t.muted}>Estimated daily usage cost</div>
+                            <strong>{health.operations.dailyEstimateInr===null?'Rates not configured':'₹'+health.operations.dailyEstimateInr.toFixed(2)}</strong>
+                            <p className={t.muted}>Requests, phone OTP and storage only</p>
+                          </div>
+                        </div>}
                         <div className={t.muted}>
                           {total ? <p className="text-xs">Median {health.p50LatencyMs} ms · P95 {health.p95LatencyMs} ms · P99 {health.p99LatencyMs} ms</p> : <p className="text-xs">No requests logged during this period.</p>}
                         </div>
@@ -3057,7 +3082,7 @@ Use @stackwire/js: createClient('${API_BASE}', '${activeProj.anonKey}').`}
                     <div>
                       <h1 className={`text-xl font-bold ${t.heading}`}>Backups &amp; Snapshots</h1>
                       <p className={`text-xs ${t.muted}`}>
-                        Automated daily backups run at <strong>02:00 UTC</strong> (rolling 7 snapshots
+                        With CRON_SECRET configured, daily backups are scheduled for <strong>02:00 UTC</strong> (rolling 7 snapshots
                         kept per project). You can also save or download a snapshot anytime.
                       </p>
                     </div>

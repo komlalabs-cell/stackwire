@@ -1,4 +1,4 @@
-import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto';
 import jwt from 'jsonwebtoken';
 
 const SCRYPT_KEYLEN = 64;
@@ -7,6 +7,16 @@ export function hashPassword(password: string): string {
   const salt = randomBytes(16).toString('hex');
   const derived = scryptSync(password, salt, SCRYPT_KEYLEN).toString('hex');
   return `${salt}:${derived}`;
+}
+
+// Login bursts must leave the event loop free for in-progress exam saves.
+export async function verifyLoginPassword(password: string, storedHash: string): Promise<boolean> {
+  const [salt, keyHex] = storedHash.split(':');
+  if (!salt || !keyHex || !/^[a-fA-F0-9]{128}$/.test(keyHex)) return false;
+  const derived = await new Promise<Buffer>((resolve, reject) => {
+    scrypt(password, salt, SCRYPT_KEYLEN, (error, key) => error ? reject(error) : resolve(key));
+  });
+  return timingSafeEqual(Buffer.from(keyHex, 'hex'), derived);
 }
 
 export function verifyPassword(password: string, storedHash: string): boolean {

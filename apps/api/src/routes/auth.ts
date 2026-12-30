@@ -6,7 +6,7 @@ import { z } from 'zod';
 import type { AppConfig } from '../config.js';
 import type { DbClient } from '../db/client.js';
 import { enforceAuthProviderEnabled, type AuthProviderKey } from '../utils/auth-providers.js';
-import { hashPassword, signToken, verifyPassword, verifyToken } from '../utils/crypto.js';
+import { hashPassword, signToken, verifyLoginPassword, verifyToken } from '../utils/crypto.js';
 import { getCanonicalApiUrl } from '../utils/release.js';
 import { verifyTotpCode } from '../utils/totp.js';
 import { recordAuthLog } from './auth-advanced.js';
@@ -180,7 +180,7 @@ export function registerAuthRoutes(
         [projectId, email]
       );
       const user = res.rows[0];
-      if (!user || !verifyPassword(parsed.data.password, user.password_hash)) {
+      if (!user || !(await verifyLoginPassword(parsed.data.password, user.password_hash))) {
         return reply.code(401).send({ error: 'Invalid email or password' });
       }
       if (user.is_disabled) {

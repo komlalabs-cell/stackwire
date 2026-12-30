@@ -1,3 +1,4 @@
+import { profiles } from '../middleware/session.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
@@ -46,7 +47,7 @@ const refreshSchema = z.object({
   refreshToken: z.string().min(1),
 });
 
-function sanitizeUser(user: UserRow) {
+function sanitizeUser(user: Omit<UserRow,'password_hash'>) {
   return {
     id: user.id,
     projectId: user.project_id,
@@ -280,16 +281,10 @@ export function registerAuthRoutes(
     '/v1/auth/me',
     { preHandler: middleware.requireUserJwt },
     async (request, reply) => {
-      const res = await db.query<UserRow>(
-        `SELECT * FROM _msb_users
-         WHERE id = $1 AND project_id = $2
-         LIMIT 1`,
-        [request.authUser!.id, request.project!.id]
-      );
-      if (!res.rows[0]) {
-        return reply.code(404).send({ error: 'User not found' });
-      }
-      return reply.send({ user: sanitizeUser(res.rows[0]) });
+      reply.header('Cache-Control','private, no-store');
+      const profile=profiles.get(request);
+      if(!profile)return reply.code(401).send({error:'Active session required'});
+      return reply.send({ user: sanitizeUser(profile) });
     }
   );
 
@@ -297,13 +292,33 @@ export function registerAuthRoutes(
     '/v1/auth/users',
     { preHandler: middleware.requireServiceKey },
     async (request, reply) => {
-      const res = await db.query<UserRow>(
-        `SELECT * FROM _msb_users
-         WHERE project_id = $1
-         ORDER BY created_at DESC`,
-        [request.project!.id]
-      );
-      return reply.send({ users: res.rows.map(sanitizeUser) });
+      reply.header('Cache-Control','private, no-store');
+      const query=request.query as Record<string,string>;
+      const fields='id,project_id,email,phone,role,metadata,email_verified,phone_verified,is_disabled,last_login_at,provider,mfa_enabled,created_at';
+      const pid=request.project!.id;
+      if(query.page===undefined && query.limit===undefined && query.search===undefined && query.status===undefined){
+        // Existing SDK clients expect an unpaginated list.
+        const res=await db.query<UserRow>(`SELECT ${fields} FROM _msb_users WHERE project_id=$1 ORDER BY created_at DESC,id DESC`,[pid]);
+        return reply.send({users:res.rows.map(sanitizeUser)});
+      }
+      const params=z.object({
+        page:z.coerce.number().int().min(1).max(1000000).default(1),
+        limit:z.coerce.number().int().min(1).max(500).default(100),
+        search:z.string().trim().max(200).default(''),
+        status:z.enum(['all','active','disabled','mfa']).default('all')
+      }).safeParse(query);
+      if(!params.success)return reply.code(400).send({error:'Invalid pagination or user filter'});
+      const {page,limit,search,status}=params.data;
+      const filter=`($2='' OR strpos(lower(email),lower($2))>0 OR strpos(lower(phone),lower($2))>0 OR strpos(lower(role),lower($2))>0)
+        AND ($3='all' OR ($3='active' AND NOT is_disabled) OR ($3='disabled' AND is_disabled) OR ($3='mfa' AND mfa_enabled))`;
+      const values=[pid,search,status];
+      const counts=await db.query(`SELECT count(*)::int AS total,
+        count(*) FILTER(WHERE is_disabled)::int AS disabled,
+        count(*) FILTER(WHERE mfa_enabled)::int AS mfa,
+        count(*) FILTER(WHERE ${filter})::int AS matched FROM _msb_users WHERE project_id=$1`,values);
+      const rows=await db.query<UserRow>(`SELECT ${fields} FROM _msb_users WHERE project_id=$1 AND ${filter}
+        ORDER BY created_at DESC,id DESC LIMIT $4 OFFSET $5`,[...values,limit,(page-1)*limit]);
+      return reply.send({users:rows.rows.map(sanitizeUser),page,limit,...counts.rows[0]});
     }
   );
 

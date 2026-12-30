@@ -2,12 +2,6 @@ import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import type { DbClient } from '../db/client.js';
 
-function percentile(sorted: number[], p: number): number {
-  if (sorted.length === 0) return 0;
-  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
-  return sorted[idx];
-}
-
 export function registerLogRoutes(
   app: FastifyInstance,
   db: DbClient,
@@ -38,14 +32,21 @@ export function registerLogRoutes(
 
   app.get('/v1/logs/stats', { preHandler: requireServiceKey }, async (request, reply) => {
     const projectId = request.project!.id;
-    const [logsRes, usersRes, otpRes, storageRes, backupRes] = await Promise.all([
-      db.query<{ status_code: number; duration_ms: number; path: string; method: string }>(
-        `SELECT status_code, duration_ms, path, method
-         FROM _msb_logs
-         WHERE project_id = $1 AND created_at > NOW() - INTERVAL '24 hours'
-         ORDER BY created_at DESC
-         LIMIT 2000`,
+    reply.header('Cache-Control','private, no-store');
+    const [logsRes, slowRes, usersRes, otpRes, storageRes, backupRes] = await Promise.all([
+      db.query<{total:number;failed:number;avg_ms:number;p50:number;p95:number;p99:number}>(
+        `SELECT COUNT(*)::integer AS total, COUNT(*) FILTER (WHERE status_code>=400)::integer AS failed,
+          COALESCE(ROUND(AVG(duration_ms)),0)::integer AS avg_ms,
+          COALESCE(percentile_disc(0.50) WITHIN GROUP (ORDER BY duration_ms),0) AS p50,
+          COALESCE(percentile_disc(0.95) WITHIN GROUP (ORDER BY duration_ms),0) AS p95,
+          COALESCE(percentile_disc(0.99) WITHIN GROUP (ORDER BY duration_ms),0) AS p99
+         FROM _msb_logs WHERE project_id=$1 AND created_at > NOW()-INTERVAL '24 hours'`,
         [projectId]
+      ),
+      db.query(
+        `SELECT status_code,duration_ms,path,method FROM _msb_logs
+         WHERE project_id=$1 AND created_at > NOW()-INTERVAL '24 hours' AND duration_ms>=500
+         ORDER BY duration_ms DESC,created_at DESC LIMIT 10`,[projectId]
       ),
       db.query<{ total: number; active_24h: number }>(
         `SELECT COUNT(*)::int AS total,
@@ -70,13 +71,8 @@ export function registerLogRoutes(
       ),
     ]);
 
-    const rows = logsRes.rows;
-    const durations = rows.map((r) => Number(r.duration_ms ?? 0)).sort((a, b) => a - b);
-    const totalRequests = rows.length;
-    const failedRequests = rows.filter((r) => r.status_code >= 400).length;
-    const avgLatencyMs =
-      durations.length > 0 ? Math.round(durations.reduce((s, v) => s + v, 0) / durations.length) : 0;
-    const slowRequests = rows.filter((r) => r.duration_ms >= 500).slice(0, 10);
+    const { total:totalRequests, failed:failedRequests, avg_ms:avgLatencyMs, p50, p95, p99 } = logsRes.rows[0];
+    const slowRequests=slowRes.rows;
 
     return reply.send({
       window: '24h',
@@ -85,9 +81,9 @@ export function registerLogRoutes(
         failed: failedRequests,
         successRate: totalRequests > 0 ? Number((((totalRequests - failedRequests) / totalRequests) * 100).toFixed(2)) : 100,
         avgLatencyMs,
-        p50LatencyMs: percentile(durations, 50),
-        p95LatencyMs: percentile(durations, 95),
-        p99LatencyMs: percentile(durations, 99),
+        p50LatencyMs: p50,
+        p95LatencyMs: p95,
+        p99LatencyMs: p99,
         slowRequests,
       },
       users: {
@@ -106,3 +102,4 @@ export function registerLogRoutes(
     });
   });
 }
+

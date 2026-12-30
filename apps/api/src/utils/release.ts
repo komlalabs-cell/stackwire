@@ -1,6 +1,6 @@
 import type { FastifyRequest } from 'fastify';
 
-export const STACKWIRE_VERSION = '0.9.6';
+export const STACKWIRE_VERSION = '0.9.7';
 export const OPENAPI_SPEC_VERSION = '3.0.3';
 export const MCP_PROTOCOL_VERSION = '2024-11-05';
 export const MCP_MANIFEST_SCHEMA_VERSION = '1.0';

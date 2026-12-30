@@ -145,14 +145,12 @@ const PROVIDER_LIST: Array<{ key: string; label: string; note: string }> = [
 export default function AuthConsole({
   anonKey,
   serviceKey,
-  users,
-  onReloadUsers,
+  onReloadUsers: reloadWorkspace,
   flashStatus,
   themeClasses: t,
 }: {
   anonKey: string;
   serviceKey: string;
-  users: AuthConsoleUser[];
   onReloadUsers: () => Promise<void>;
   flashStatus: (msg: string) => void;
   themeClasses: Record<string, string>;
@@ -237,20 +235,35 @@ export default function AuthConsole({
     }
   }
 
-  const filteredUsers = useMemo(() => {
-    const q = userSearch.trim().toLowerCase();
-    return users.filter((u) => {
-      if (userStatusFilter === 'active' && u.isDisabled) return false;
-      if (userStatusFilter === 'disabled' && !u.isDisabled) return false;
-      if (userStatusFilter === 'mfa' && !u.mfaEnabled) return false;
-      if (!q) return true;
-      return (
-        u.email.toLowerCase().includes(q) ||
-        (u.phone ?? '').toLowerCase().includes(q) ||
-        u.role.toLowerCase().includes(q)
-      );
-    });
-  }, [users, userSearch, userStatusFilter]);
+  type UserPage = {users:AuthConsoleUser[]; total:number; matched:number; disabled:number; mfa:number};
+  const [page,setPage]=useState(1);
+  const [revision,refresh]=useState(0);
+  const [directory,setDirectory]=useState<UserPage|null>(null);
+  const [directoryError,setDirectoryError]=useState(false);
+  const [exporting,setExporting]=useState(false);
+  const listUsers=useCallback((index:number,limit=100)=>{
+    const query=new URLSearchParams({page:String(index),limit:String(limit),search:userSearch.trim(),status:userStatusFilter});
+    return apiFetch<UserPage>('/v1/auth/users?'+query.toString(),{apiKey:serviceKey});
+  },[serviceKey,userSearch,userStatusFilter]);
+  useEffect(()=>{
+    let active=true;
+    setDirectory(null);
+    setDirectoryError(false);
+    const timer=setTimeout(()=>{
+      listUsers(page).then(result=>{
+        if(!active)return;
+        if(!result.users.length && page>1){setPage(Math.max(1,Math.ceil(result.matched/100)));return;}
+        setDirectory(result);
+      }).catch(()=>{if(active)setDirectoryError(true)});
+    },200);
+    return ()=>{active=false; clearTimeout(timer)};
+  },[page,listUsers,revision]);
+  async function onReloadUsers(){
+    refresh(x=>x+1);
+    await reloadWorkspace();
+  }
+  const filteredUsers=directory?.users??[];
+  const pageCount=Math.max(1,Math.ceil((directory?.matched??0)/100));
 
   const filteredLogs = useMemo(() => {
     const q = logFilter.trim().toLowerCase();
@@ -263,9 +276,19 @@ export default function AuthConsole({
     );
   }, [logs, logFilter]);
 
-  function exportUsersCsv() {
+  async function exportUsersCsv() {
+    if(exporting||!directory?.matched)return;
+    setExporting(true);
+    try {
+    const all:AuthConsoleUser[]=[];
+    for(let i=1;i<=Math.ceil(directory.matched/500);i++){
+      const chunk=await listUsers(i,500);
+      if(chunk.matched!==directory.matched)throw Error('Directory changed');
+      all.push(...chunk.users);
+    }
+    if(new Set(all.map(x=>x.id)).size!==directory.matched)throw Error('Directory changed');
     const header = 'id,email,phone,role,provider,email_verified,phone_verified,mfa_enabled,is_disabled,last_login_at,created_at';
-    const lines = filteredUsers.map((u) =>
+    const lines = all.map((u) =>
       [
         u.id,
         u.email,
@@ -279,7 +302,7 @@ export default function AuthConsole({
         u.lastLoginAt ?? '',
         u.createdAt ?? u.created_at ?? '',
       ]
-        .map((v) => `"${String(v).replace(/"/g, '""')}"`)
+        .map((v) => `"${String(v).replace(/^(\s*[=+@-])/, "'$1").replace(/"/g, '""')}"`)
         .join(',')
     );
     const blob = new Blob([[header, ...lines].join('\n')], { type: 'text/csv;charset=utf-8;' });
@@ -289,10 +312,10 @@ export default function AuthConsole({
     a.download = 'stackwire-users.csv';
     a.click();
     URL.revokeObjectURL(url);
+    } catch { setErrorMsg('Could not export complete results. Refresh the directory and retry.'); }
+    finally { setExporting(false); }
   }
 
-  const mfaUsers = users.filter((u) => u.mfaEnabled);
-  const disabledUsers = users.filter((u) => u.isDisabled);
   const activeSessions = sessions.filter((s) => !s.revoked_at);
 
   return (
@@ -434,21 +457,24 @@ export default function AuthConsole({
           <div className={`rounded-xl border p-5 ${t.card}`}>
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <h3 className={`text-sm font-bold ${t.heading}`}>
-                Project Users ({filteredUsers.length} / {users.length})
+                Project Users {directory ? '('+directory.matched+' of '+directory.total+')' : ''}
               </h3>
               <div className="flex flex-wrap items-center gap-2">
+                <button type="button" disabled={!directory||page<=1} className="text-xs disabled:opacity-40" onClick={()=>setPage(page-1)}>Previous</button>
+                <span className="text-xs">Page {page} / {directory?pageCount:'…'}</span>
+                <button type="button" disabled={!directory||page>=pageCount} className="text-xs disabled:opacity-40" onClick={()=>setPage(page+1)}>Next</button>
                 <div className="relative">
                   <Search className={`pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 ${t.muted}`} />
                   <input
                     placeholder="Search email, phone, role"
                     value={userSearch}
-                    onChange={(e) => setUserSearch(e.target.value)}
+                    onChange={(e) => {setPage(1); setUserSearch(e.target.value)}}
                     className={`rounded-lg border py-1.5 pl-8 pr-3 text-xs ${t.input}`}
                   />
                 </div>
                 <select
                   value={userStatusFilter}
-                  onChange={(e) => setUserStatusFilter(e.target.value as any)}
+                  onChange={(e) => {setPage(1); setUserStatusFilter(e.target.value as any)}}
                   className={`rounded-lg border px-2 py-1.5 text-xs ${t.input}`}
                 >
                   <option value="all">All statuses</option>
@@ -457,11 +483,11 @@ export default function AuthConsole({
                   <option value="mfa">MFA enabled</option>
                 </select>
                 <button
-                  onClick={exportUsersCsv}
+                  onClick={exportUsersCsv} disabled={!directory?.matched||exporting}
                   className={`flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs ${t.border} ${t.rowHover}`}
                 >
                   <Download className="h-3 w-3" />
-                  Export CSV
+                  {exporting?'Exporting…':'Export matches'}
                 </button>
               </div>
             </div>
@@ -589,7 +615,7 @@ export default function AuthConsole({
                   {filteredUsers.length === 0 && (
                     <tr>
                       <td colSpan={6} className={`px-3 py-6 text-center ${t.muted}`}>
-                        No matching users in this project.
+                        {directoryError?'Unable to load users. Refresh to retry.':directory?'No matching users in this project.':'Loading users…'}
                       </td>
                     </tr>
                   )}
@@ -943,11 +969,11 @@ export default function AuthConsole({
           <div className="grid gap-3 md:grid-cols-3">
             <div className={`rounded-lg border p-3 ${t.subcard} ${t.border}`}>
               <div className={`text-[11px] ${t.muted}`}>MFA Enrolled Users</div>
-              <div className="mt-1 text-2xl font-bold">{mfaUsers.length}</div>
+              <div className="mt-1 text-2xl font-bold">{directory?.mfa??'—'}</div>
             </div>
             <div className={`rounded-lg border p-3 ${t.subcard} ${t.border}`}>
               <div className={`text-[11px] ${t.muted}`}>Total Users</div>
-              <div className="mt-1 text-2xl font-bold">{users.length}</div>
+              <div className="mt-1 text-2xl font-bold">{directory?.total??'—'}</div>
             </div>
             <div className={`rounded-lg border p-3 ${t.subcard} ${t.border}`}>
               <div className={`text-[11px] ${t.muted}`}>Protocol</div>
@@ -983,7 +1009,7 @@ export default function AuthConsole({
           <div className="grid gap-3 md:grid-cols-3 text-xs">
             <div className={`rounded-lg border p-3 ${t.subcard} ${t.border}`}>
               <div className={t.muted}>Disabled Accounts</div>
-              <div className="mt-1 text-xl font-bold">{disabledUsers.length}</div>
+              <div className="mt-1 text-xl font-bold">{directory?.disabled??'—'}</div>
             </div>
             <div className={`rounded-lg border p-3 ${t.subcard} ${t.border}`}>
               <div className={t.muted}>OTP Lockout Threshold</div>

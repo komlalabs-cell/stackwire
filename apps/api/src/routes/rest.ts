@@ -1,3 +1,4 @@
+import { coalesce } from '../utils/coalesce.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { DbClient } from '../db/client.js';
 import { projectSchemaName, quoteIdent } from '../utils/identifiers.js';
@@ -163,13 +164,20 @@ export function registerRestRoutes(
   requireProjectKey: (req: any, rep: any) => Promise<unknown>,
   hub?: RealtimeHub
 ) {
-  async function ensureTableExists(projectId: string, tableName: string): Promise<boolean> {
-    const res = await db.query(
-      `SELECT 1 FROM _msb_tables WHERE project_id = $1 AND name = $2 LIMIT 1`,
-      [projectId, tableName]
-    );
-    return res.rows.length > 0;
-  }
+  const lookup=coalesce(async (key:string)=>{
+    const [pid,table]=JSON.parse(key) as [string,string];
+    const result=await db.query<TablePolicy>(`
+      SELECT p.select_rule AS "selectRule",p.insert_rule AS "insertRule",
+             p.update_rule AS "updateRule",p.delete_rule AS "deleteRule",p.owner_column AS "ownerColumn"
+      FROM _msb_tables t JOIN _msb_policies p ON p.project_id=t.project_id AND p.table_name=t.name
+      WHERE t.project_id=$1 AND t.name=$2 LIMIT 1`,[pid,table]);
+    return result.rows[0];
+  });
+  const hasTimestamp=coalesce(async (relation:string)=>{
+    const r=await db.query(`SELECT 1 FROM pg_catalog.pg_attribute
+      WHERE attrelid=to_regclass($1) AND attname='updated_at' AND NOT attisdropped LIMIT 1`,[relation]);
+    return r.rows.length>0;
+  });
 
   app.get(
     '/v1/rest/:table',
@@ -186,11 +194,11 @@ export function registerRestRoutes(
         return reply.code(400).send({ error: err.message });
       }
 
-      if (!(await ensureTableExists(projectId, table))) {
+      const policy=await lookup(JSON.stringify([projectId,table]));
+      if (!policy) {
         return reply.code(404).send({ error: `Table "${table}" not found` });
       }
 
-      const policy = await getTablePolicy(db, projectId, table);
       if (!checkRuleAccess(policy.selectRule, request, reply)) return;
 
       const ownerFilter =
@@ -327,11 +335,11 @@ export function registerRestRoutes(
         return reply.code(400).send({ error: err.message });
       }
 
-      if (!(await ensureTableExists(projectId, table))) {
+      const policy=await lookup(JSON.stringify([projectId,table]));
+      if (!policy) {
         return reply.code(404).send({ error: `Table "${table}" not found` });
       }
 
-      const policy = await getTablePolicy(db, projectId, table);
       if (!checkRuleAccess(policy.insertRule, request, reply)) return;
 
       const body = request.body;
@@ -475,11 +483,11 @@ export function registerRestRoutes(
         return reply.code(400).send({ error: err.message });
       }
 
-      if (!(await ensureTableExists(projectId, table))) {
+      const policy=await lookup(JSON.stringify([projectId,table]));
+      if (!policy) {
         return reply.code(404).send({ error: `Table "${table}" not found` });
       }
 
-      const policy = await getTablePolicy(db, projectId, table);
       if (!checkRuleAccess(policy.updateRule, request, reply)) return;
 
       const body = request.body as Record<string, unknown> | undefined;
@@ -543,13 +551,7 @@ export function registerRestRoutes(
         }
       }
       if (!updateCols.includes('updated_at')) {
-        const hasUpdatedAt = await db.query(
-          `SELECT 1 FROM information_schema.columns
-           WHERE table_schema = $1 AND table_name = $2 AND column_name = 'updated_at'
-           LIMIT 1`,
-          [projectSchemaName(projectId), table]
-        );
-        if (hasUpdatedAt.rows.length > 0) {
+        if (await hasTimestamp(schemaIdent+'.'+tableIdent)) {
           setClauses.push(`"updated_at" = NOW()`);
         }
       }
@@ -580,11 +582,11 @@ export function registerRestRoutes(
         return reply.code(400).send({ error: err.message });
       }
 
-      if (!(await ensureTableExists(projectId, table))) {
+      const policy=await lookup(JSON.stringify([projectId,table]));
+      if (!policy) {
         return reply.code(404).send({ error: `Table "${table}" not found` });
       }
 
-      const policy = await getTablePolicy(db, projectId, table);
       if (!checkRuleAccess(policy.deleteRule, request, reply)) return;
 
       const ownerFilter =
@@ -616,3 +618,4 @@ export function registerRestRoutes(
     }
   );
 }
+

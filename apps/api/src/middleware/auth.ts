@@ -1,3 +1,5 @@
+import { profiles, sessionReader } from './session.js';
+import { coalesce } from '../utils/coalesce.js';
 import { timingSafeEqual } from 'node:crypto';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { AppConfig } from '../config.js';
@@ -63,12 +65,9 @@ export function createAuthMiddleware(db: DbClient, config: AppConfig) {
     failedAdminAttempts.delete(ip);
   }
 
-  async function requireProjectKey(request: FastifyRequest, reply: FastifyReply) {
-    const apiKey = extractApiKey(request);
-    if (!apiKey) {
-      return reply.code(401).send({ error: 'Missing project API key (x-api-key or apikey header)' });
-    }
-
+  const readSession=sessionReader(db);
+  const disabled=new WeakSet<FastifyRequest>();
+  const lookupProject=coalesce(async (apiKey:string)=>{
     const res = await db.query<ProjectRecord>(
       `SELECT id, name, slug, anon_key, service_key, plan_tier, never_pauses, single_device_auth, created_at
        FROM _msb_projects
@@ -77,40 +76,34 @@ export function createAuthMiddleware(db: DbClient, config: AppConfig) {
       [apiKey]
     );
 
-    const project = res.rows[0];
+    return res.rows[0];
+  });
+
+  async function requireProjectKey(request: FastifyRequest, reply: FastifyReply) {
+    const apiKey = extractApiKey(request);
+    if (!apiKey) {
+      return reply.code(401).send({ error: 'Missing project API key (x-api-key or apikey header)' });
+    }
+
+    const project = await lookupProject(apiKey);
     if (!project) {
       return reply.code(401).send({ error: 'Invalid project API key' });
     }
 
-    request.project = project;
+    request.project = {...project};
     request.keyRole = safeEqualString(apiKey, project.service_key) ? 'service' : 'anon';
 
     const jwtToken = extractBearerJwt(request);
-    if (jwtToken) {
-      try {
-        const decoded = verifyToken(jwtToken, config.jwtSecret);
-        if (decoded.type === 'access' && decoded.projectId === project.id) {
-          const active = await db.query<{active_session_id:string}>(
-            `SELECT u.active_session_id FROM _msb_users u
-             LEFT JOIN _msb_auth_sessions s ON s.user_id=u.id AND s.id=$3
-             WHERE u.id=$1 AND u.project_id=$2 AND NOT u.is_disabled
-             AND s.id IS NOT NULL AND s.revoked_at IS NULL AND s.expires_at>NOW()`,
-            [decoded.sub,project.id,decoded.sid ?? null])
-          const sessionValid = active.rows.length > 0 && (!project.single_device_auth ||
-            Boolean(decoded.sid && active.rows[0].active_session_id===decoded.sid))
-          if (sessionValid) {
-            request.authUser = {
-              id: decoded.sub,
-              projectId: decoded.projectId,
-              email: decoded.email,
-              role: decoded.role,
-            };
-          }
-        }
-      } catch {
-        // Ignore invalid optional JWT on public routes; requireUserJwt enforces it when required.
-      }
-    }
+    if (!jwtToken) return;
+    let decoded;
+    try { decoded=verifyToken(jwtToken,config.jwtSecret); }
+    catch { return; } // Public routes may be accessed anonymously.
+    if(decoded.type!=='access'||decoded.projectId!==project.id||!decoded.sid)return;
+    const row=await readSession({uid:decoded.sub,pid:project.id,sid:decoded.sid});
+    if(row?.is_disabled){disabled.add(request);return;}
+    if(!row?.valid)return;
+    profiles.set(request,row);
+    request.authUser={id:row.id,projectId:row.project_id,email:row.email,role:row.role};
   }
 
   async function requireServiceKey(request: FastifyRequest, reply: FastifyReply) {
@@ -125,46 +118,8 @@ export function createAuthMiddleware(db: DbClient, config: AppConfig) {
     await requireProjectKey(request, reply);
     if (reply.sent) return;
 
-    const jwtToken = extractBearerJwt(request);
-    if (!jwtToken) {
-      return reply.code(401).send({ error: 'Missing Authorization Bearer access token' });
-    }
-
-    try {
-      const decoded = verifyToken(jwtToken, config.jwtSecret);
-      if (decoded.type !== 'access' || decoded.projectId !== request.project!.id) {
-        return reply.code(401).send({ error: 'Invalid token for this project' });
-      }
-      const userCheck = await db.query<{ is_disabled: boolean; revoked_at: string | null }>(
-        `SELECT COALESCE(u.is_disabled, FALSE) AS is_disabled, s.revoked_at
-         FROM _msb_users u
-         LEFT JOIN _msb_auth_sessions s ON s.id = $2 AND s.user_id = u.id
-         WHERE u.id = $1 AND u.project_id = $3
-         LIMIT 1`,
-        [decoded.sub, decoded.sid ?? null, request.project!.id]
-      );
-      const state = userCheck.rows[0];
-      if (!state) {
-        return reply.code(401).send({ error: 'User no longer exists' });
-      }
-      if (state.is_disabled) {
-        return reply.code(403).send({ error: 'Account has been disabled' });
-      }
-      if (decoded.sid && state.revoked_at) {
-        return reply.code(401).send({ error: 'Session has been revoked' });
-      }
-      if (!request.authUser) {
-        return reply.code(401).send({ error: 'Session invalidated or expired' });
-      }
-      request.authUser = {
-        id: decoded.sub,
-        projectId: decoded.projectId,
-        email: decoded.email,
-        role: decoded.role,
-      };
-    } catch {
-      return reply.code(401).send({ error: 'Invalid or expired access token' });
-    }
+    if(disabled.has(request))return reply.code(403).send({error:'Account has been disabled'});
+    if(!request.authUser)return reply.code(401).send({error:'Valid access token and active session required'});
   }
 
   return {

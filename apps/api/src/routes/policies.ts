@@ -110,10 +110,10 @@ export async function getTablePolicy(
 
   if (!res.rows[0]) {
     return {
-      selectRule: 'public',
-      insertRule: 'public',
-      updateRule: 'public',
-      deleteRule: 'public',
+      selectRule: 'service_only',
+      insertRule: 'service_only',
+      updateRule: 'service_only',
+      deleteRule: 'service_only',
       ownerColumn: 'user_id',
     };
   }
@@ -263,3 +263,4 @@ export function registerPolicyRoutes(
     }
   );
 }
+

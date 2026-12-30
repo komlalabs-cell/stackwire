@@ -44,7 +44,7 @@ import {
   X,
 } from 'lucide-react';
 import { API_BASE, STACKWIRE_RELEASE, apiFetch } from '@/lib/api';
-import AuthConsole, { type AuthConsoleUser } from '@/components/AuthConsole';
+import AuthConsole from '@/components/AuthConsole';
 
 type DashTab =
   | 'overview'
@@ -249,7 +249,7 @@ export default function DeveloperDashboardPage() {
   const [savedQueries, setSavedQueries] = useState<SavedQuery[]>([]);
 
   // Auth
-  const [users, setUsers] = useState<AuthConsoleUser[]>([]);
+
 
   // Storage
   const [buckets, setBuckets] = useState<Array<{ id: string; name: string; isPublic?: boolean }>>([]);
@@ -270,6 +270,21 @@ export default function DeveloperDashboardPage() {
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('general');
   const [renameValue, setRenameValue] = useState('');
   const [deleteConfirm, setDeleteConfirm] = useState('');
+
+  type ApiHealth = {total:number;failed:number;avgLatencyMs:number;p50LatencyMs:number;p95LatencyMs:number;p99LatencyMs:number;successRate:number};
+  const [health,setHealth]=useState<ApiHealth|null>(null);
+  const [refreshHealth,setRefreshHealth]=useState(0);
+  const [healthError,setHealthError]=useState(false);
+  useEffect(()=>{
+    let active=true;
+    setHealth(null);
+    setHealthError(false);
+    if(tab!=='billing'||!activeProj)return;
+    apiFetch<{requests:ApiHealth}>('/v1/logs/stats',{apiKey:activeProj.serviceKey})
+      .then(value=>{if(active)setHealth(value.requests)})
+      .catch(()=>{if(active)setHealthError(true)});
+    return ()=>{active=false};
+  },[activeProj,tab,refreshHealth]);
 
   // Billing & Logs
   const [logs, setLogs] = useState<
@@ -510,13 +525,9 @@ export default function DeveloperDashboardPage() {
     setRenameValue(p.name);
     setDeleteConfirm('');
     try {
-      const [uRes, tRes, usrRes, bRes, fRes, lRes] = await Promise.all([
+      const [uRes, tRes, bRes, fRes, lRes] = await Promise.all([
         devFetch<{ usage: typeof usage }>(`/v1/dev/projects/${p.id}/usage`),
         apiFetch<{ tables: TableMeta[] }>('/v1/tables', { apiKey: p.serviceKey }),
-        apiFetch<{ users: AuthConsoleUser[] }>(
-          '/v1/auth/users',
-          { apiKey: p.serviceKey }
-        ),
         apiFetch<{ buckets: Array<{ id: string; name: string; isPublic?: boolean }> }>(
           '/v1/storage/buckets',
           { apiKey: p.serviceKey }
@@ -528,7 +539,7 @@ export default function DeveloperDashboardPage() {
       ]);
       setUsage(uRes.usage);
       setTables(tRes.tables);
-      setUsers(usrRes.users);
+
       setBuckets(bRes.buckets);
       setFunctionsList(fRes.functions);
       setLogs(lRes.logs);
@@ -2243,7 +2254,7 @@ export default function DeveloperDashboardPage() {
                 <AuthConsole
                   anonKey={activeProj.anonKey}
                   serviceKey={activeProj.serviceKey}
-                  users={users}
+                  key={activeProj.id}
                   onReloadUsers={() => loadProjectWorkspace(activeProj)}
                   flashStatus={flashStatus}
                   themeClasses={t}
@@ -2750,16 +2761,13 @@ Use @stackwire/js: createClient('${API_BASE}', '${activeProj.anonKey}').`}
 
                   {/* API Monitoring & Latency Summary */}
                   {(() => {
-                    const total = logs.length;
-                    const okCount = logs.filter((l) => l.status_code < 400).length;
-                    const errCount = total - okCount;
-                    const avgMs = total
-                      ? Math.round(logs.reduce((acc, l) => acc + (l.duration_ms ?? 0), 0) / total)
-                      : 0;
-                    const okPct = total ? Math.round((okCount / total) * 100) : 100;
+                    if(!activeProj)return null;
+                    if(!health)return <div className={t.muted}>{healthError?'API metrics unavailable.':'Loading API metrics…'} {healthError&&<button onClick={()=>setRefreshHealth(x=>x+1)}>Retry</button>}</div>;
+                    const {total,failed:errCount,avgLatencyMs:avgMs,successRate:okPct}=health;
                     return (
                       <div className={`rounded-xl border p-5 space-y-4 ${t.card}`}>
-                        <h3 className={`text-sm font-bold ${t.heading}`}>API Monitoring &amp; Health</h3>
+                        <h3 className={`text-sm font-bold ${t.heading}`}>API Monitoring · Last 24 hours</h3>
+                        <button className="text-xs underline" onClick={()=>setRefreshHealth(x=>x+1)}>Refresh metrics</button>
                         <div className="grid gap-3 sm:grid-cols-4 text-xs">
                           <div className={`rounded-lg border p-3 ${t.subcard}`}>
                             <div className={t.muted}>Logged Requests</div>
@@ -2767,7 +2775,7 @@ Use @stackwire/js: createClient('${API_BASE}', '${activeProj.anonKey}').`}
                           </div>
                           <div className={`rounded-lg border p-3 ${t.subcard}`}>
                             <div className={t.muted}>Success Rate</div>
-                            <div className="mt-1 text-xl font-bold text-emerald-500">{okPct}%</div>
+                            <div className="mt-1 text-xl font-bold text-emerald-500">{total?okPct+'%':'—'}</div>
                           </div>
                           <div className={`rounded-lg border p-3 ${t.subcard}`}>
                             <div className={t.muted}>Errors (4xx/5xx)</div>
@@ -2780,10 +2788,13 @@ Use @stackwire/js: createClient('${API_BASE}', '${activeProj.anonKey}').`}
                             <div className={`mt-1 text-xl font-bold ${t.heading}`}>{avgMs} ms</div>
                           </div>
                         </div>
+                        <div className={t.muted}>
+                          {total ? <p className="text-xs">Median {health.p50LatencyMs} ms · P95 {health.p95LatencyMs} ms · P99 {health.p99LatencyMs} ms</p> : <p className="text-xs">No requests logged during this period.</p>}
+                        </div>
                         <div className="h-2 w-full overflow-hidden rounded-full bg-rose-500/30">
                           <div
                             className="h-full bg-emerald-500 transition-all"
-                            style={{ width: `${okPct}%` }}
+                            style={{ width: `${total?okPct:0}%` }}
                           />
                         </div>
                       </div>

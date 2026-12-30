@@ -97,8 +97,9 @@ export async function saveProjectBackupSnapshot(
 
   // Independent credentials and bucket. Keep the local snapshot even if the archive is unavailable.
   let archiveState='disabled';
+  let store:ReturnType<typeof archiveStore>=null;
   try {
-    const store=archiveStore();
+    store=archiveStore();
     if (store) {
       const bytes=await writeArchive(store,'stackwire/'+projectId+'/'+id+'.json.gz',jsonStr);
       await db.query("UPDATE _msb_backups SET archive_state='verified',archive_bytes=$2 WHERE id=$1",[id,bytes]);
@@ -107,7 +108,7 @@ export async function saveProjectBackupSnapshot(
   } catch {
     archiveState='failed';
     await db.query("UPDATE _msb_backups SET archive_state='failed' WHERE id=$1",[id]);
-  }
+  } finally { store?.client.destroy(); }
   // Keep latest 7 snapshots per project to protect database storage
   await db.query(
     `DELETE FROM _msb_backups

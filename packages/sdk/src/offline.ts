@@ -148,11 +148,11 @@ export class OfflineManager {
     return saved;
   }
   // Coordinate IndexedDB read-modify-write across tabs. Custom adapters own their locking.
-  private exclusive<T>(work:()=>Promise<T>):Promise<T> {
+  private async exclusive<T>(work:()=>Promise<T>):Promise<T> {
     if (!(this.adapter instanceof IndexedDbOfflineAdapter) || typeof navigator==='undefined' || !navigator.locks)
       return work();
     const ns=this.namespace, epoch=this.epoch;
-    return navigator.locks.request('sw-offline-'+ns, async()=>{
+    return await navigator.locks.request('sw-offline-'+ns, async()=>{
       const queue=await this.adapter.loadQueue(ns);
       if (epoch!==this.epoch) throw new Error('Account changed during sync');
       this.queue=queue;
@@ -413,9 +413,9 @@ export class OfflineManager {
     this.epoch++;
     this.queue = [];
     const adapter = this.adapter, ns = this.namespace;
-    const clear = this.writes.then(() =>
+    const clear = this.writes.then(async () =>
       adapter instanceof IndexedDbOfflineAdapter && typeof navigator!=='undefined' && navigator.locks
-        ? navigator.locks.request('sw-offline-'+ns,()=>adapter.clearNamespace(ns))
+        ? await navigator.locks.request('sw-offline-'+ns,()=>adapter.clearNamespace(ns))
         : adapter.clearNamespace(ns));
     this.writes = clear.catch(() => {});
     await clear;

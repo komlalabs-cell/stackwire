@@ -803,7 +803,8 @@ export function registerAuthAdvancedRoutes(
     const settings = await enforceAuthProviderEnabled(db, projectId, 'magic_link', reply);
     if (!settings) return;
 
-    if (parsed.data.redirectTo && !allowedDestination(settings,parsed.data.redirectTo))
+    const target=parsed.data.redirectTo || settings.site_url;
+    if (target && !allowedDestination(settings,target))
       return reply.code(400).send({error:'Register the exact HTTPS redirect URL first'});
     const email = parsed.data.email.toLowerCase().trim();
     const rawToken = randomBytes(24).toString('base64url');
@@ -816,13 +817,14 @@ export function registerAuthAdvancedRoutes(
        VALUES ($1,$2,$3,'email','magic_link',$4,0,1,'sent',$5,$6)`,
       [randomUUID(), projectId, email, tokenHash, request.ip ?? '', expiresAt]
     );
-    const linkBase = (parsed.data.redirectTo || settings.site_url || 'https://stackwire-web.vercel.app').replace(/\/$/, '');
+    const destination=new URL(parsed.data.redirectTo || settings.site_url || 'https://stackwire-web.vercel.app');
+    destination.searchParams.set('magic_token',rawToken);
     const delivery = await sendEmailMessage(
       {
         provider: settings.email_provider,
         to: email,
         subject: 'Your Magic Sign-In Link',
-        text: `Sign in using this one-time link: ${linkBase}?magic_token=${rawToken}`,
+        text: `Sign in using this one-time link: ${destination.href}`,
       },
       config.resendApiKey
     );

@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   studio:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 12
     env:
       NEXT_TELEMETRY_DISABLED: 1
@@ -21,7 +21,7 @@ jobs:
           node-version: '22'
       - run: npm install --ignore-scripts --no-audit --no-fund
       - run: npm run build:api && npm run build:web
-      - run: npm install --prefix .qa --no-audit --no-fund playwright@1.56.1 && .qa/node_modules/.bin/playwright install chromium
+      - run: npm install --prefix .qa --no-audit --no-fund playwright@1.56.1
       - name: Check project navigation with disposable data
         run: |
           npm run start --workspace=apps/web -- -H 127.0.0.1 > /tmp/studio.log 2>&1 &

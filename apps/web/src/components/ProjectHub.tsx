@@ -2,7 +2,7 @@
 
 import {useEffect,useRef,useState} from 'react';
 import {ArrowUpRight,Check,Copy,FolderOpen,Layers,Plus,RefreshCw,Search,Sparkles,Tag,X} from 'lucide-react';
-import {API_BASE,STACKWIRE_RELEASE} from '@/lib/api';
+import {apiFetch,API_BASE,STACKWIRE_RELEASE} from '@/lib/api';
 
 export type Project = {
   id:string; name:string; slug:string; anonKey:string; serviceKey:string;
@@ -123,4 +123,46 @@ export function ProjectHub({projects,t,open,show,loading,error,reload}:{
     })}
     <footer className={'border-t pt-4 text-xs '+t.border+' '+t.muted}>Stackwire Studio · {STACKWIRE_RELEASE} · <a href="/status" className="underline">System status</a></footer>
   </div>;
+}
+
+type Access={id:string;name:string;token_prefix:string;scopes:string[];revoked_at:string|null};
+export function SchemaAccess({project,t}:{project:Project;t:Palette}){
+  const [entries,setEntries]=useState<Access[]>([]);
+  const [secret,setSecret]=useState<{id:string;value:string}|null>(null);
+  const [busy,setBusy]=useState(false);
+  const [notice,setNotice]=useState('');
+  const apiKey=project.serviceKey;
+  async function refresh(){
+    const result=await apiFetch<{tokens:Access[]}>('/v1/ai/tokens',{apiKey});
+    setEntries(result.tokens.filter(entry=>!entry.revoked_at&&entry.scopes.length===1&&entry.scopes[0]==='schema_only'));
+  }
+  useEffect(()=>{refresh().catch(()=>setNotice('Could not load AI connections.'))},[apiKey]);
+  async function change(id?:string){
+    setBusy(true);setNotice('');
+    try{
+      if(id){
+        await apiFetch('/v1/ai/tokens/'+id,{apiKey,method:'DELETE'});
+        if(secret?.id===id)setSecret(null);
+        setNotice('Access revoked.');
+      }else{
+        const issued=await apiFetch<{secret:string;token:{id:string}}>('/v1/ai/tokens',{
+          apiKey,method:'POST',body:JSON.stringify({name:'Studio schema access',scopes:['schema_only']})});
+        setSecret({id:issued.token.id,value:issued.secret});
+      }
+      await refresh();
+    }catch(e){setNotice(e instanceof Error?e.message:'Could not update access.')}
+    finally{setBusy(false)}
+  }
+  return <div className="space-y-3 text-xs">
+    <p className={t.muted}>Optional MCP connection. This token allows schema inspection, type generation and blueprint listings. It cannot read rows or change your project. It stays active until revoked.</p>
+    {secret?<div className="space-y-2">
+      <p>Save this token now in your AI tool’s private credential settings. Never paste it into chat.</p>
+      <input aria-label="New schema token" className={'w-full rounded-lg border p-2 '+t.input} readOnly type="password" value={secret.value} onFocus={e=>e.target.select()}/>
+      <button className="mr-4 font-semibold" onClick={async()=>{try{await navigator.clipboard.writeText(secret.value);setNotice('Token copied.')}catch{setNotice('Clipboard unavailable. Select and copy the token.')}}}>Copy token</button>
+      <button onClick={()=>{setSecret(null);setNotice('')}}>Done</button>
+    </div>:<button className={'rounded-lg border px-3 py-2 font-semibold '+t.card} disabled={busy} onClick={()=>change()}>Create schema-only token</button>}
+    {entries.map(entry=><div className="flex items-center justify-between" key={entry.id}><code>{entry.token_prefix}…</code>
+      <button disabled={busy} className="text-rose-500" onClick={()=>{if(window.confirm('Revoke this schema connection?'))void change(entry.id)}}>Revoke</button></div>)}
+    {notice&&<p role="status">{notice}</p>}
+  </div>
 }

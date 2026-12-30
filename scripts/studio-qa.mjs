@@ -6,7 +6,7 @@ import {loadConfig} from '../apps/api/dist/config.js';
 
 assert(process.env.NODE_ENV==='test' && !process.env.DATABASE_URL && !process.env.VERCEL);
 const {app}=await buildApp({config:loadConfig({adminSecret:randomUUID(),jwtSecret:randomUUID(),resendApiKey:''}),logger:false,inMemoryDb:true});
-const browser=await chromium.launch();
+const browser=await chromium.launch({channel:'chrome'});
 try {
   const page=await browser.newPage({permissions:['clipboard-write','clipboard-read']});
   page.setDefaultTimeout(15000);
@@ -55,6 +55,17 @@ try {
   assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
   await button('Open First client').click();
   await page.getByRole('heading',{name:'First client',exact:true}).waitFor();
+  await button('Connect').click();
+  await button('Manage AI access →').click();
+  await button('Copy template').click();
+  await page.getByText('Copied!',{exact:true}).waitFor();
+  const template=await page.evaluate(()=>navigator.clipboard.readText());
+  assert(template.includes('<SCOPED_AI_TOKEN>')&&!template.includes('msb_service_'));
+  await button('Create schema-only token').click();
+  await button('Copy token').waitFor();
+  page.once('dialog',d=>d.accept());
+  await button('Revoke').click();
+  await page.getByText('Access revoked.').waitFor();
   await button('All projects').click();
   await button('Open Second client').waitFor();
   await button('Open First client').waitFor();

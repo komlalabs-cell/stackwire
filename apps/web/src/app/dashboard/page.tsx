@@ -44,7 +44,7 @@ import {
   X,
 } from 'lucide-react';
 import { API_BASE, STACKWIRE_RELEASE, apiFetch } from '@/lib/api';
-import {ProjectHub,ProjectDialog,brief,type Panel} from '@/components/ProjectHub';
+import {ProjectHub,ProjectDialog,SchemaAccess,brief,type Panel} from '@/components/ProjectHub';
 import AuthConsole from '@/components/AuthConsole';
 
 type DashTab =
@@ -1179,7 +1179,7 @@ export default function DeveloperDashboardPage() {
         <button
           type="button"
           onClick={() => openProject(null)}
-          title="All projects"
+          title="Back to project directory"
           className={`mb-4 flex items-center gap-2.5 rounded-lg p-1.5 text-emerald-500 ${
             navExpanded ? 'w-full' : 'justify-center'
           }`}
@@ -2571,7 +2571,7 @@ export default function DeveloperDashboardPage() {
                                   mcpServers: {
                                     stackwire: {
                                       url: `${API_BASE}/v1/mcp`,
-                                      headers: { 'x-api-key': activeProj.serviceKey },
+                                      headers: { 'x-api-key': '<SCOPED_AI_TOKEN>' },
                                     },
                                   },
                                 },
@@ -2582,7 +2582,7 @@ export default function DeveloperDashboardPage() {
                           }
                           className={`text-[11px] text-emerald-500 hover:underline`}
                         >
-                          {copiedId === 'mcp-json' ? 'Copied!' : 'Copy JSON'}
+                          {copiedId === 'mcp-json' ? 'Copied!' : 'Copy template'}
                         </button>
                       </div>
                       <pre className={`overflow-auto rounded-lg p-3 font-mono text-[11px] ${t.codeBg}`}>
@@ -2591,12 +2591,13 @@ export default function DeveloperDashboardPage() {
     "stackwire": {
       "url": "${API_BASE}/v1/mcp",
       "headers": {
-        "x-api-key": "${showServiceKey ? activeProj.serviceKey : `${activeProj.serviceKey.slice(0, 14)}••••••••••••`}"
+        "x-api-key": "<SCOPED_AI_TOKEN>"
       }
     }
   }
 }`}
                       </pre>
+                      <SchemaAccess project={activeProj} t={t}/>
                     </div>
 
                     <div className={`rounded-xl border p-5 space-y-2.5 ${t.card}`}>
@@ -3693,6 +3694,7 @@ export default function DeveloperDashboardPage() {
               </button>
             </div>
             <div className="space-y-3 text-xs">
+              <button className="font-semibold text-emerald-600" onClick={()=>{setConnectOpen(false);setTab('docs')}}>Manage AI access →</button>
               <div>
                 <div className={`mb-1 ${t.muted}`}>SDK Quickstart (@stackwire/js)</div>
                 <pre className={`overflow-auto rounded-lg p-3 font-mono ${t.codeBg}`}>
@@ -3704,7 +3706,7 @@ const db = createClient('${API_BASE}', '${activeProj.anonKey}');`}
                 <div className={`mb-1 ${t.muted}`}>MCP Endpoint (Cursor / Claude / Gemini)</div>
                 <pre className={`overflow-auto rounded-lg p-3 font-mono ${t.codeBg}`}>
 {`URL: ${API_BASE}/v1/mcp
-Header x-api-key: ${showServiceKey ? activeProj.serviceKey : `${activeProj.serviceKey.slice(0, 14)}••••••••••••`}`}
+Header x-api-key: <SCOPED_AI_TOKEN>`}
                 </pre>
               </div>
             </div>

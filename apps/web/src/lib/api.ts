@@ -80,7 +80,7 @@ export async function apiFetch<T>(
 ): Promise<T> {
   const { adminSecret, apiKey, headers, ...rest } = options;
   const mergedHeaders: Record<string, string> = {
-    'Content-Type': 'application/json',
+    ...(rest.body!=null?{'Content-Type':'application/json'}:{}),
     ...(headers as Record<string, string> | undefined),
   };
   if (adminSecret) mergedHeaders['x-admin-secret'] = adminSecret;

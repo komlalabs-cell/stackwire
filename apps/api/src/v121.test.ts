@@ -54,3 +54,21 @@ it('reports missing mail setup, preserves valid links on failure and consumes a 
   expect((await resend()).json().alreadyVerified).toBe(true);
  }finally{await app.close()}
 });
+it('limits schema-only AI access to project structure and respects revocation',async()=>{
+ const {app,call,signup}=await setup();
+ try{
+  const account=await signup();
+  const project=(await call('projects',account.token,{name:'Studio sample'})).json().project;
+  const headers={'x-api-key':project.serviceKey};
+  const issued=(await app.inject({url:'/v1/ai/tokens',method:'POST',headers,payload:{name:'Read schema',scopes:['schema_only']}})).json();
+  expect(issued.secret).toBeTruthy();
+  const tool=(name:string)=>app.inject({method:'POST',url:'/v1/mcp',headers:{'x-api-key':issued.secret},
+    payload:{id:1,jsonrpc:'2.0',method:'tools/call',params:{name,arguments:{}}}});
+  expect((await tool('list_tables')).json().result).toBeDefined();
+  for(const name of ['query_rows','run_sql','create_table','read_redacted_logs','apply_blueprint']){
+    expect((await tool(name)).json().error.message).toContain('lacks required scope');
+  }
+  expect((await app.inject({method:'DELETE',url:'/v1/ai/tokens/'+issued.token.id,headers})).statusCode).toBe(200);
+  expect((await tool('list_tables')).statusCode).toBe(401);
+ }finally{await app.close()}
+});

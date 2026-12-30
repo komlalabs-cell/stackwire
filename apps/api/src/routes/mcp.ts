@@ -16,6 +16,7 @@ import {
 } from '../utils/release.js';
 
 export type AiScope =
+  | 'schema_only'
   | 'read_only'
   | 'db_design'
   | 'dev_access'
@@ -25,6 +26,7 @@ export type AiScope =
   | 'deployment';
 
 const AI_SCOPES: AiScope[] = [
+  'schema_only',
   'read_only',
   'db_design',
   'dev_access',
@@ -368,6 +370,7 @@ Discovery Manifest: ${baseUrl}/v1/mcp/manifest
         if (grantedScopes) {
           const requiredScope = TOOL_REQUIRED_SCOPE[toolName] ?? 'dev_access';
           const allowed =
+            (grantedScopes.has('schema_only') && ['list_tables','inspect_schema_erd','generate_typescript_types','list_blueprints'].includes(toolName)) ||
             grantedScopes.has(requiredScope) ||
             (requiredScope !== 'deployment' && grantedScopes.has('dev_access'));
           if (!allowed) {
@@ -670,3 +673,4 @@ Discovery Manifest: ${baseUrl}/v1/mcp/manifest
     });
   });
 }
+

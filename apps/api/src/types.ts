@@ -4,6 +4,7 @@ export interface ProjectRecord {
   id: string;
   name: string;
   slug: string;
+  category?: string;
   anon_key: string;
   service_key: string;
   plan_tier?: string;
@@ -26,3 +27,4 @@ declare module 'fastify' {
     authUser?: AuthUser;
   }
 }
+

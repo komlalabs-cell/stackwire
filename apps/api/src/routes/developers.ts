@@ -48,7 +48,8 @@ const loginSchema = z.object({
 });
 
 const createProjectSchema = z.object({
-  name: z.string().min(2).max(80),
+  name: z.string().trim().min(2).max(80),
+  category: z.string().trim().min(1).max(40).refine(v=>!/[\x00-\x1F]/.test(v)).optional(),
 });
 
 const PLAN_LIMITS = {
@@ -126,6 +127,7 @@ export function registerDeveloperRoutes(
     );
   }
 
+  const deliveryReady=()=>Boolean(config.resendApiKey?.trim() && process.env.RESEND_FROM_EMAIL?.trim());
   function sanitizeDev(dev: DevRow) {
     return {
       id: dev.id,
@@ -133,6 +135,7 @@ export function registerDeveloperRoutes(
       fullName: dev.full_name,
       planTier: dev.plan_tier,
       emailVerified: Boolean(dev.email_verified),
+      verificationAvailable:deliveryReady(),
       limits: PLAN_LIMITS[dev.plan_tier] ?? PLAN_LIMITS.free,
       createdAt: dev.created_at,
     };
@@ -148,7 +151,7 @@ export function registerDeveloperRoutes(
     const initialTier='free';
     const verificationToken = randomBytes(20).toString('hex');
     const origin=getCanonicalWebUrl();
-    const verifyLink = `${origin}/dashboard?verifyToken=${encodeURIComponent(verificationToken)}`;
+    const verifyLink = `${origin}/dashboard#verifyToken=${encodeURIComponent(verificationToken)}`;
 
     try {
       const res = await db.query<DevRow>(
@@ -158,7 +161,7 @@ export function registerDeveloperRoutes(
         [id, email, hashPassword(parsed.data.password), parsed.data.fullName.trim(), initialTier, digest(verificationToken)]
       );
       const dev = res.rows[0];
-      const mail = await sendResendEmail(config.resendApiKey, {
+      const mail = await sendResendEmail(deliveryReady()?config.resendApiKey:undefined, {
         to: email,
         subject: 'Confirm your Stackwire Studio email',
         text: `Welcome to Stackwire Studio!\n\nClick the link below to verify your email address:\n${verifyLink}\n\nOr paste this verification token in Studio:\n${verificationToken}`,
@@ -179,7 +182,7 @@ export function registerDeveloperRoutes(
 
   app.post('/v1/dev/verify-email', async (request, reply) => {
     const { token = '' } = (request.body ?? {}) as { token?: string };
-    if (!token.trim()) {
+    if (typeof token!=='string' || !token.trim()) {
       return reply.code(400).send({ error: 'Verification token is required' });
     }
     const res = await db.query<DevRow>(
@@ -204,22 +207,23 @@ export function registerDeveloperRoutes(
     if (dev.email_verified) {
       return reply.send({ alreadyVerified: true });
     }
-    const verificationToken = randomBytes(20).toString('hex');
-    await db.query(`UPDATE _msb_developers SET verification_token = $1,verify_until=NOW()+interval '1 day' WHERE id = $2`, [
-      digest(verificationToken),
-      dev.id,
-    ]);
-    const origin=getCanonicalWebUrl();
-    const verifyLink = `${origin}/dashboard?verifyToken=${encodeURIComponent(verificationToken)}`;
-    const mail = await sendResendEmail(config.resendApiKey, {
-      to: dev.email,
-      subject: 'Confirm your Stackwire Studio email',
-      text: `Click the link below to verify your email address:\n${verifyLink}\n\nOr paste this verification token in Studio:\n${verificationToken}`,
+    if(!deliveryReady()) return reply.code(503).send({error:'Email delivery needs a Resend API key and verified sender on the Stackwire API.'});
+    const reservation=await db.query(
+      `UPDATE _msb_developers SET verification_requested_at=NOW()
+       WHERE id=$1 AND NOT email_verified AND (verification_requested_at IS NULL OR
+       verification_requested_at<NOW()-interval '60 seconds') RETURNING id`,[dev.id]);
+    if(!reservation.rowCount) return reply.header('Retry-After','60').code(429).send({error:'Wait one minute before requesting another link.'});
+    const verificationToken=randomBytes(20).toString('hex');
+    const link=getCanonicalWebUrl()+'/dashboard#verifyToken='+verificationToken;
+    const mail=await sendResendEmail(config.resendApiKey,{
+      to:dev.email,subject:'Confirm your Stackwire Studio email',
+      text:'Confirm your email within 24 hours. Open this link in Studio.\n\n'+link+'\n\nOr paste this code into Studio.\n'+verificationToken
     });
-    return reply.send({
-      sent: mail.sent,
-
-    });
+    if(!mail.sent) return reply.code(502).send({error:'The mail service did not confirm sending. Check the sender domain and key. Your previous link is still valid until it expires.'});
+    const updated=await db.query(
+      `UPDATE _msb_developers SET verification_token=$1, verify_until=NOW()+interval '1 day'
+       WHERE id=$2 AND NOT email_verified RETURNING id`,[digest(verificationToken),dev.id]);
+    return reply.send(updated.rowCount?{sent:true}:{alreadyVerified:true});
   });
 
   app.post('/v1/dev/request-reset', async (request, reply) => {
@@ -292,7 +296,7 @@ export function registerDeveloperRoutes(
     const dev = await requireDevJwt(request, reply);
     if (!dev) return;
     const res = await db.query<ProjectRecord>(
-      `SELECT id, name, slug, anon_key, service_key, plan_tier, never_pauses, single_device_auth, created_at
+      `SELECT id, name, slug, category, anon_key, service_key, plan_tier, never_pauses, single_device_auth, created_at
        FROM _msb_projects
        WHERE developer_id = $1
        ORDER BY created_at DESC`,
@@ -303,6 +307,7 @@ export function registerDeveloperRoutes(
         id: p.id,
         name: p.name,
         slug: p.slug,
+        category: p.category,
         anonKey: p.anon_key,
         serviceKey: p.service_key,
         planTier: p.plan_tier ?? dev.plan_tier,
@@ -322,16 +327,6 @@ export function registerDeveloperRoutes(
     }
 
     const limit = PLAN_LIMITS[dev.plan_tier] ?? PLAN_LIMITS.free;
-    const countRes = await db.query<{ c: number }>(
-      `SELECT COUNT(*)::int AS c FROM _msb_projects WHERE developer_id = $1`,
-      [dev.id]
-    );
-    if ((countRes.rows[0]?.c ?? 0) >= limit.maxProjects) {
-      return reply.code(402).send({
-        error: `Free plan allows up to ${limit.maxProjects} projects (with 14-day inactivity pause). Upgrade to Stackwire Pro ($19/mo) for unlimited projects & never-pause.`,
-      });
-    }
-
     const id = randomUUID();
     const baseSlug = parsed.data.name
       .toLowerCase()
@@ -343,23 +338,28 @@ export function registerDeveloperRoutes(
     const serviceKey = generateApiKey('msb_service');
 
     const neverPauses = dev.plan_tier !== 'free';
-    const res = await db.query<ProjectRecord>(
-      `INSERT INTO _msb_projects (id, name, slug, anon_key, service_key, plan_tier, never_pauses, developer_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-       RETURNING id, name, slug, anon_key, service_key, plan_tier, never_pauses, single_device_auth, created_at`,
-      [id, parsed.data.name, slug, anonKey, serviceKey, dev.plan_tier, neverPauses, dev.id]
-    );
-    await db.exec(`CREATE SCHEMA IF NOT EXISTS ${quoteIdent(projectSchemaName(id), 'schema')}`);
-    const p = res.rows[0];
+    const p=await db.transaction(async tx=>{
+      await tx.query('SELECT id FROM _msb_developers WHERE id=$1 FOR UPDATE',[dev.id]);
+      const count=await tx.query<{n:number}>('SELECT count(*)::int AS n FROM _msb_projects WHERE developer_id=$1',[dev.id]);
+      if(count.rows[0].n>=limit.maxProjects) return null;
+      const result=await tx.query<ProjectRecord>(
+        `INSERT INTO _msb_projects (id,name,slug,anon_key,service_key,plan_tier,never_pauses,developer_id,category)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+        [id,parsed.data.name,slug,anonKey,serviceKey,dev.plan_tier,neverPauses,dev.id,parsed.data.category??'Uncategorized']);
+      await tx.exec(`CREATE SCHEMA ${quoteIdent(projectSchemaName(id),'schema')}`);
+      return result.rows[0];
+    });
+    if(!p) return reply.code(402).send({error:`Your ${dev.plan_tier} plan allows ${limit.maxProjects} projects. Open an existing project or review your plan.`});
     return reply.code(201).send({
       project: {
         id: p.id,
         name: p.name,
         slug: p.slug,
+        category: p.category,
         anonKey: p.anon_key,
         serviceKey: p.service_key,
         planTier: p.plan_tier ?? dev.plan_tier,
-        neverPauses: true,
+        neverPauses: p.never_pauses ?? true,
         singleDeviceAuth: false,
         createdAt: p.created_at,
       },
@@ -519,6 +519,9 @@ export function registerDeveloperRoutes(
       dev = inserted.rows[0];
     }
 
+    if (!dev.email_verified) {
+      dev=(await db.query<DevRow>("UPDATE _msb_developers SET email_verified=TRUE,verification_token='',verify_until=NULL WHERE id=$1 RETURNING *",[dev.id])).rows[0];
+    }
     const token = signDevToken(dev);
     if (redirectTo) {
       const dest = new URL(redirectTo);
@@ -532,15 +535,15 @@ export function registerDeveloperRoutes(
     const dev = await requireDevJwt(request, reply);
     if (!dev) return;
     const { id } = request.params as { id: string };
-    const parsed = z.object({ name: z.string().min(2).max(60) }).safeParse(request.body);
+    const parsed = createProjectSchema.partial().refine(v=>v.name!==undefined || v.category!==undefined).safeParse(request.body);
     if (!parsed.success) {
-      return reply.code(400).send({ error: 'Project name must be 2–60 characters.' });
+      return reply.code(400).send({ error: 'Use a 2–80 character project name or a 1–40 character category.' });
     }
     const res = await db.query<ProjectRecord>(
-      `UPDATE _msb_projects SET name = $1
+      `UPDATE _msb_projects SET name = COALESCE($1,name), category = COALESCE($4,category)
        WHERE id = $2 AND developer_id = $3
-       RETURNING id, name, slug, anon_key, service_key, plan_tier, never_pauses, single_device_auth, created_at`,
-      [parsed.data.name.trim(), id, dev.id]
+       RETURNING id, name, slug, category, anon_key, service_key, plan_tier, never_pauses, single_device_auth, created_at`,
+      [parsed.data.name??null, id, dev.id, parsed.data.category??null]
     );
     const p = res.rows[0];
     if (!p) return reply.code(404).send({ error: 'Project not found' });
@@ -549,10 +552,11 @@ export function registerDeveloperRoutes(
         id: p.id,
         name: p.name,
         slug: p.slug,
+        category: p.category,
         anonKey: p.anon_key,
         serviceKey: p.service_key,
         planTier: p.plan_tier ?? 'free',
-        neverPauses: true,
+        neverPauses: p.never_pauses ?? true,
         singleDeviceAuth: Boolean(p.single_device_auth),
         createdAt: p.created_at,
       },
@@ -581,7 +585,7 @@ export function registerDeveloperRoutes(
     const res = await db.query<ProjectRecord>(
       `UPDATE _msb_projects SET anon_key = $1, service_key = $2
        WHERE id = $3 AND developer_id = $4
-       RETURNING id, name, slug, anon_key, service_key, plan_tier, never_pauses, single_device_auth, created_at`,
+       RETURNING id, name, slug, category, anon_key, service_key, plan_tier, never_pauses, single_device_auth, created_at`,
       [newAnon, newService, id, dev.id]
     );
     const p = res.rows[0];
@@ -590,10 +594,11 @@ export function registerDeveloperRoutes(
         id: p.id,
         name: p.name,
         slug: p.slug,
+        category: p.category,
         anonKey: p.anon_key,
         serviceKey: p.service_key,
         planTier: p.plan_tier ?? 'free',
-        neverPauses: true,
+        neverPauses: p.never_pauses ?? true,
         singleDeviceAuth: Boolean(p.single_device_auth),
         createdAt: p.created_at,
       },

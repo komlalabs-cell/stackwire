@@ -44,6 +44,7 @@ import {
   X,
 } from 'lucide-react';
 import { API_BASE, STACKWIRE_RELEASE, apiFetch } from '@/lib/api';
+import {ProjectHub,ProjectDialog,brief,type Panel} from '@/components/ProjectHub';
 import AuthConsole from '@/components/AuthConsole';
 
 type DashTab =
@@ -69,6 +70,7 @@ interface Developer {
   fullName: string;
   planTier: 'free' | 'pro' | 'custom';
   emailVerified?: boolean;
+  verificationAvailable?:boolean;
   limits: {
     priceMonthlyUsd: number;
     maxDbMb: number;
@@ -79,6 +81,7 @@ interface Developer {
 }
 
 interface DevProject {
+  category?:string;createdAt?:string;
   id: string;
   name: string;
   slug: string;
@@ -165,7 +168,13 @@ export default function DeveloperDashboardPage() {
   const [tab, setTab] = useState<DashTab>('overview');
   const [projects, setProjects] = useState<DevProject[]>([]);
   const [activeProj, setActiveProj] = useState<DevProject | null>(null);
-  const [newProjName, setNewProjName] = useState('');
+  const [panel,setPanel]=useState<Panel|null>(null);
+  const [projectError,setProjectError]=useState('');
+  const [loadingProjects,setLoadingProjects]=useState(true);
+  const [verificationMessage,setVerificationMessage]=useState('');
+  const [checking,setChecking]=useState(false);
+  const [code,setCode]=useState('');
+  const [checkedId,setCheckedId]=useState('');
   const [statusMsg, setStatusMsg] = useState('');
   const [copiedId, setCopiedId] = useState('');
   const [showServiceKey, setShowServiceKey] = useState(false);
@@ -407,19 +416,10 @@ export default function DeveloperDashboardPage() {
     }
 
     const params = new URLSearchParams(window.location.search);
-    const verifyTok = params.get('verifyToken');
-    if (verifyTok) {
-      apiFetch<{ verified?: boolean; developer?: Developer }>('/v1/dev/verify-email', {
-        method: 'POST',
-        body: JSON.stringify({ token: verifyTok }),
-      })
-        .then((res) => {
-          if (res.developer) setDev(res.developer);
-          setAuthNotice('Email confirmed! Your account is now verified.');
-          flashStatus('Email verified!');
-        })
-        .catch((err) => setAuthError(err?.message ?? 'Invalid verification link'))
-        .finally(() => window.history.replaceState({}, '', '/dashboard'));
+    const verifyTok = new URLSearchParams(window.location.hash.slice(1)).get('verifyToken')||params.get('verifyToken');
+    if(verifyTok){
+      window.history.replaceState({},'', '/dashboard');
+      void verifyAddress(verifyTok);
     }
     const oauthToken = new URLSearchParams(window.location.hash.slice(1)).get('devToken');
     if (oauthToken) {
@@ -472,29 +472,67 @@ export default function DeveloperDashboardPage() {
     });
   }
 
+  async function verifyAddress(value:string){
+    setChecking(true);
+    try{
+      const result=await apiFetch<{developer:Developer}>('/v1/dev/verify-email',{method:'POST',body:JSON.stringify({token:value.trim()})});
+      setCheckedId(result.developer.id);
+      setDev(previous=>previous?.id===result.developer.id?result.developer:previous);
+      setAuthNotice('Email confirmed. Sign in to open your projects.');
+      setAuthMode('login');
+      setVerificationMessage('Email confirmed.');
+      setCode('');
+    }catch(err){
+      const message=err instanceof Error?err.message:'Confirmation failed. Request a new link.';
+      setVerificationMessage(message);setAuthError(message);
+    }finally{setChecking(false)}
+  }
+
+  async function resend(){
+    setChecking(true);
+    try{
+      const response=await devFetch<{sent?:boolean;alreadyVerified?:boolean}>('/v1/dev/resend-verification',{method:'POST'});
+      if(response.alreadyVerified) setDev(previous=>previous?{...previous,emailVerified:true}:null);
+      setVerificationMessage(response.sent?'Mail provider accepted your request. Check the inbox and spam folder. The link expires in 24 hours.':response.alreadyVerified?'Email confirmed.':'No email was sent. Check email settings.');
+    }catch(err){setVerificationMessage(err instanceof Error?err.message:'Unable to send email.')}
+    finally{setChecking(false)}
+  }
+
+  function openProject(project:DevProject|null){
+    // Start a fresh workspace so no in-flight results or revealed keys carry over.
+    window.location.assign(project?'/dashboard?project='+encodeURIComponent(project.id):'/dashboard');
+  }
+
   async function loadDashboard() {
     if (!token) return;
+    setLoadingProjects(true);setProjectError('');
+    const current=()=>window.localStorage.getItem('msb_dev_token')===token;
     try {
-      const [meRes, projRes, ordRes] = await Promise.all([
-        devFetch<{ developer: Developer }>('/v1/dev/me'),
-        devFetch<{ projects: DevProject[] }>('/v1/dev/projects'),
-        devFetch<{ orders: typeof myOrders }>('/v1/dev/orders'),
-      ]);
-      setDev(meRes.developer);
-      setProjects(projRes.projects);
-      setMyOrders(ordRes.orders);
-      if (projRes.projects.length > 0 && !activeProj) {
-        setActiveProj(projRes.projects[0]);
+      const me=await devFetch<{developer:Developer}>('/v1/dev/me');
+      if(!current()) return;
+      setDev(me.developer);
+      void devFetch<{orders:typeof myOrders}>('/v1/dev/orders').then(r=>{if(current())setMyOrders(r.orders)}).catch(()=>{});
+      const list=await devFetch<{projects:DevProject[]}>('/v1/dev/projects');
+      if(!current())return;
+      setProjects(list.projects);
+      const id=new URLSearchParams(window.location.search).get('project');
+      const selected=list.projects.find(p=>p.id===id);
+      if(id&&!selected){
+        setProjectError('This project is unavailable in this account. Check your sign-in email.');
+        window.history.replaceState({},'','/dashboard');
       }
-    } catch {
-      window.localStorage.removeItem('msb_dev_token');
-      setToken('');
-      setDev(null);
-    }
+      setActiveProj(selected??null);
+    } catch(err:any) {
+      if(!current())return;
+      if(err?.status===401){
+        window.localStorage.removeItem('msb_dev_token');setToken('');setDev(null);setProjects([]);setActiveProj(null);
+        setAuthMode('login');setAuthError('Session expired. Please sign in again.');
+      }else setProjectError('Unable to load projects. Your session is still saved.');
+    } finally{if(current())setLoadingProjects(false)}
   }
 
   useEffect(() => {
-    if (token) loadDashboard();
+    if (token) void loadDashboard();
   }, [token]);
 
   async function loadTableData(p: DevProject, tableName: string) {
@@ -620,21 +658,14 @@ export default function DeveloperDashboardPage() {
     }
   }
 
-  async function handleCreateProject(e: React.FormEvent) {
-    e.preventDefault();
-    if (!newProjName.trim()) return;
-    try {
-      const res = await devFetch<{ project: DevProject }>('/v1/dev/projects', {
-        method: 'POST',
-        body: JSON.stringify({ name: newProjName.trim() }),
-      });
-      setNewProjName('');
-      setProjects((prev) => [res.project, ...prev]);
-      setActiveProj(res.project);
-      flashStatus(`Created project "${res.project.name}"`);
-    } catch (err: any) {
-      flashStatus(err?.message ?? 'Failed to create project');
-    }
+  async function saveProject(name:string,category:string,existing?:DevProject){
+    const {project}=await devFetch<{project:DevProject}>(existing?'/v1/dev/projects/'+existing.id:'/v1/dev/projects',{
+      method:existing?'PATCH':'POST',body:JSON.stringify({name,category})
+    });
+    setProjects(prev=>existing?prev.map(p=>p.id===project.id?project:p):[project,...prev]);
+    if(activeProj?.id===project.id)setActiveProj(project);
+    setPanel(existing?null:{kind:'ai',project,created:true});
+    flashStatus(existing?'Changes saved':'Project created');
   }
 
   async function handleRunSql() {
@@ -864,6 +895,7 @@ export default function DeveloperDashboardPage() {
     return tableRows.filter((r) => JSON.stringify(r).toLowerCase().includes(q));
   }, [tableRows, rowSearch]);
 
+  if(token&&!dev) return <main className={'grid min-h-screen place-items-center '+t.shell}><div role="status">{projectError||'Opening Stackwire Studio…'} {projectError&&<button onClick={()=>void loadDashboard()} className="underline">Retry</button>}</div></main>;
   if (!token || !dev) {
     return (
       <div className={`flex min-h-screen items-center justify-center p-6 ${t.shell}`}>
@@ -1140,14 +1172,14 @@ export default function DeveloperDashboardPage() {
     <div className={`flex min-h-screen ${t.shell}`}>
       {/* Expandable Navigation Rail */}
       <aside
-        className={`flex flex-col border-r py-3 transition-all duration-200 ${t.rail} ${
+        className={`${activeProj?'flex':'hidden'} flex-col border-r py-3 transition-all duration-200 ${t.rail} ${
           navExpanded ? 'w-56 px-3' : 'w-14 items-center px-2'
         }`}
       >
         <button
           type="button"
-          onClick={() => setTab('overview')}
-          title="Stackwire Studio Overview"
+          onClick={() => openProject(null)}
+          title="All projects"
           className={`mb-4 flex items-center gap-2.5 rounded-lg p-1.5 text-emerald-500 ${
             navExpanded ? 'w-full' : 'justify-center'
           }`}
@@ -1203,8 +1235,7 @@ export default function DeveloperDashboardPage() {
             title="Sign Out"
             onClick={() => {
               window.localStorage.removeItem('msb_dev_token');
-              setToken('');
-              setDev(null);
+              window.location.replace('/dashboard');
             }}
             className={`flex h-9 items-center gap-2.5 rounded-lg text-xs hover:text-rose-400 ${
               navExpanded ? 'w-full px-2.5' : 'w-9 justify-center'
@@ -1220,31 +1251,17 @@ export default function DeveloperDashboardPage() {
       <div className="flex flex-1 flex-col min-w-0">
         {/* Top Breadcrumb Bar */}
         <header className={`flex flex-wrap items-center justify-between gap-3 border-b px-5 py-2.5 ${t.header}`}>
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span className={`font-semibold ${t.heading}`}>{dev.email}</span>
-            <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold uppercase text-emerald-500">
-              {dev.planTier}
-            </span>
-            <span className={t.muted}>/</span>
-            <select
-              value={activeProj?.id ?? ''}
-              onChange={(e) => {
-                const found = projects.find((p) => p.id === e.target.value) ?? null;
-                setActiveProj(found);
-              }}
-              className={`rounded-lg border px-2.5 py-1 text-xs font-medium ${t.input}`}
-            >
-              {projects.length === 0 && <option value="">No projects yet</option>}
-              {projects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
-            <span className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase text-amber-500">
-              production
-            </span>
-
+          <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
+            {activeProj?<button onClick={()=>openProject(null)} className={'flex items-center gap-2 rounded-lg border px-3 py-2 font-semibold '+t.card}><FolderOpen size={15}/>All projects</button>:
+              <span className={'flex items-center gap-2 text-base font-bold '+t.heading}><Database size={19} className="text-emerald-500"/>Stackwire Studio</span>}
+            <span className={'max-w-full break-all '+t.muted}>{dev.email}</span>
+            <span className="rounded bg-emerald-500/15 px-1.5 py-1 text-[10px] font-bold uppercase text-emerald-600">{dev.planTier}</span>
+            {activeProj&&<select aria-label="Switch project" value={activeProj.id}
+              onChange={e=>openProject(projects.find(p=>p.id===e.target.value)??null)}
+              className={'max-w-full rounded-lg border px-2.5 py-1.5 text-xs '+t.input}>
+              {projects.map(p=><option key={p.id} value={p.id}>{p.name} · {p.category||'Uncategorized'}</option>)}
+            </select>}
+            {activeProj&&<button className="rounded-lg bg-emerald-500/15 px-3 py-2 font-semibold" onClick={()=>setPanel({kind:'ai',project:activeProj})}>Build with AI</button>}
             {activeProj && (
               <button
                 onClick={() => setConnectOpen(true)}
@@ -1292,71 +1309,35 @@ export default function DeveloperDashboardPage() {
               </button>
             </div>
 
-            <form onSubmit={handleCreateProject} className="flex gap-1.5">
-              <input
-                required
-                placeholder="New project name"
-                value={newProjName}
-                onChange={(e) => setNewProjName(e.target.value)}
-                className={`w-32 rounded-lg border px-2.5 py-1 text-xs ${t.input}`}
-              />
-              <button className="flex items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1 text-xs font-bold text-zinc-950 hover:bg-emerald-400">
-                <Plus className="h-3.5 w-3.5" />
-                New
-              </button>
-            </form>
-
-            <Link
-              href="/"
-              className={`rounded-lg border px-2.5 py-1 text-xs ${t.card}`}
-              title="Go to Landing Page (stays signed in)"
-            >
-              Home
-            </Link>
+            {activeProj?<button onClick={()=>setPanel({kind:'new'})} className="flex items-center gap-1 rounded-lg bg-emerald-500 px-3 py-2 text-xs font-bold text-zinc-950"><Plus size={14}/>New project</button>:<>
+              <button onClick={()=>setTab(tab==='billing'?'overview':'billing')} className={'rounded-lg border px-3 py-1.5 text-xs '+t.card}>{tab==='billing'?'All projects':'Billing'}</button>
+              <Link href="/" className={'rounded-lg border px-3 py-1.5 text-xs '+t.card}>Website</Link>
+              <button onClick={()=>{localStorage.removeItem('msb_dev_token');window.location.replace('/dashboard')}} className={'rounded-lg border px-3 py-1.5 text-xs '+t.card}>Sign out</button>
+            </>}
           </div>
         </header>
 
-        {dev.emailVerified === false && (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-5 py-2 text-xs text-amber-500">
-            <span>
-              Please confirm your email address (<strong>{dev.email}</strong>).
-            </span>
-            <button
-              type="button"
-              onClick={async () => {
-                try {
-                  const res = await devFetch<{ sent?: boolean; verificationToken?: string }>(
-                    '/v1/dev/resend-verification',
-                    { method: 'POST' }
-                  );
-                  if (res.sent) {
-                    flashStatus('Confirmation email sent!');
-                  } else {
-                    flashStatus('Email delivery unavailable. Check the API email configuration.');
-                  }
-                } catch (err: any) {
-                  flashStatus(err?.message ?? 'Could not send confirmation email');
-                }
-              }}
-              className="rounded border border-amber-500/40 bg-amber-500/20 px-2.5 py-1 font-semibold hover:bg-amber-500/30"
-            >
-              Verify / Resend Email
-            </button>
+        {panel&&<ProjectDialog key={panel.kind} panel={panel} close={()=>setPanel(null)} t={t} open={openProject} save={saveProject}/>}
+        {dev.emailVerified===false && checkedId!==dev.id && <div className={'border-b px-5 py-3 text-xs '+t.subcard}>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="min-w-0 break-words"><strong>Email unconfirmed.</strong> {dev.verificationAvailable?'Confirm your address to protect your account.':'Confirmation emails are paused. The site owner needs to configure the email sender.'}</p>
+            <div className="flex flex-wrap items-center gap-3">
+              {dev.verificationAvailable?<button disabled={checking} onClick={resend} className={'rounded-lg border px-3 py-2 font-semibold '+t.card}>Resend email</button>:
+                <details className="max-w-sm"><summary className="cursor-pointer font-medium">Email setup</summary>
+                <p className="mt-2">In Vercel → stackwire-api → Settings → Environment Variables, add RESEND_API_KEY and RESEND_FROM_EMAIL for Production. Use a verified sender, redeploy the API and refresh Studio.</p></details>}
+              <details><summary className="cursor-pointer font-medium">Enter a code</summary>
+                <form className="mt-2 flex flex-wrap gap-2" onSubmit={e=>{e.preventDefault();void verifyAddress(code)}}>
+                  <input aria-label="Confirmation code" required type="password" value={code} onChange={e=>setCode(e.target.value)} className={'min-w-0 rounded border p-2 '+t.input}/>
+                  <button disabled={checking||!code.trim()} className="font-semibold">Confirm</button>
+                </form></details>
+            </div>
           </div>
-        )}
-
-        {/* Main Content Area */}
+          {verificationMessage&&<p role="status" className="mt-2">{verificationMessage}</p>}
+        </div>}
+        {checkedId===dev.id&&<p role="status" className="px-5 py-2 text-sm text-emerald-600">Email confirmed.</p>}
         <main className="flex-1 overflow-y-auto">
           {!activeProj && tab !== 'billing' ? (
-            <div className="p-6">
-              <div className={`rounded-2xl border p-10 text-center ${t.card}`}>
-                <h2 className={`text-lg font-bold ${t.heading}`}>Welcome to Stackwire Studio</h2>
-                <p className={`mt-2 text-xs ${t.muted}`}>
-                  Create your first project in the top bar to provision your Postgres database,
-                  Auth, Storage, Edge Functions, and MCP keys.
-                </p>
-              </div>
-            </div>
+            <ProjectHub t={t} projects={projects} show={setPanel} open={openProject} loading={loadingProjects} error={projectError} reload={()=>void loadDashboard()}/>
           ) : (
             <>
               {/* OVERVIEW */}
@@ -2561,8 +2542,7 @@ export default function DeveloperDashboardPage() {
                       <button
                         onClick={() =>
                           copyText(
-                            'ai-prompt',
-                            `Use Stackwire Cloud as my backend (${API_BASE}).\nRead ${API_BASE}/llms.txt for full docs.\nPlugin manifest: ${API_BASE}/.well-known/ai-plugin.json\nMCP endpoint: ${API_BASE}/v1/mcp (header x-api-key)\nPublic Anon Key: ${activeProj.anonKey}\nUse @stackwire/js: createClient('${API_BASE}', '${activeProj.anonKey}').`
+                            'ai-prompt',brief(activeProj)
                           )
                         }
                         className="flex items-center gap-1 rounded bg-emerald-500 px-3 py-1 text-[11px] font-bold text-zinc-950"
@@ -2572,12 +2552,7 @@ export default function DeveloperDashboardPage() {
                       </button>
                     </div>
                     <pre className={`overflow-auto rounded-lg p-4 font-mono text-xs whitespace-pre-wrap ${t.codeBg}`}>
-{`Use Stackwire Cloud as my backend (${API_BASE}).
-Read ${API_BASE}/llms.txt for full docs.
-Plugin manifest: ${API_BASE}/.well-known/ai-plugin.json
-MCP endpoint: ${API_BASE}/v1/mcp (header x-api-key)
-Public Anon Key: ${activeProj.anonKey}
-Use @stackwire/js: createClient('${API_BASE}', '${activeProj.anonKey}').`}
+{brief(activeProj)}
                     </pre>
                   </div>
 
@@ -3529,7 +3504,7 @@ Use @stackwire/js: createClient('${API_BASE}', '${activeProj.anonKey}').`}
                               });
                               const remaining = projects.filter((p) => p.id !== activeProj.id);
                               setProjects(remaining);
-                              setActiveProj(remaining[0] ?? null);
+                              window.history.replaceState({},'','/dashboard');setActiveProj(null);
                               setTab('overview');
                               flashStatus(`Deleted project "${activeProj.name}"`);
                             }}

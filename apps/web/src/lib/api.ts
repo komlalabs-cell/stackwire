@@ -93,7 +93,7 @@ export async function apiFetch<T>(
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data?.error ?? `Request failed (${res.status})`);
+    throw Object.assign(new Error(data?.error ?? `Request failed (${res.status})`),{status:res.status});
   }
   return data as T;
 }

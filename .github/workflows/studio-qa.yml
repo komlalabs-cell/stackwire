@@ -1,0 +1,29 @@
+name: Studio project navigation
+on:
+  workflow_dispatch:
+  push:
+    branches: [stackwire-studio-121]
+permissions:
+  contents: read
+jobs:
+  studio:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      NEXT_TELEMETRY_DISABLED: 1
+      NEXT_PUBLIC_API_URL: /local-api
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --ignore-scripts --no-audit --no-fund
+      - run: npm run build:api && npm run build:web
+      - run: npm install --prefix .qa --no-audit --no-fund playwright@1.56.1 && .qa/node_modules/.bin/playwright install chromium
+      - name: Check project navigation with disposable data
+        run: |
+          npm run start --workspace=apps/web -- -H 127.0.0.1 > /tmp/studio.log 2>&1 &
+          curl -fsS --retry 15 --retry-connrefused http://127.0.0.1:3000/dashboard >/dev/null
+          NODE_ENV=test node scripts/studio-qa.mjs

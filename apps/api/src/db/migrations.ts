@@ -197,6 +197,8 @@ CREATE TABLE IF NOT EXISTS _msb_developers (
 );
 
 ALTER TABLE _msb_developers ADD COLUMN IF NOT EXISTS session_epoch TEXT NOT NULL DEFAULT '';
+ALTER TABLE _msb_projects ADD COLUMN IF NOT EXISTS category TEXT NOT NULL DEFAULT 'Uncategorized';
+ALTER TABLE _msb_developers ADD COLUMN IF NOT EXISTS verification_requested_at TIMESTAMPTZ;
 ALTER TABLE _msb_developers ADD COLUMN IF NOT EXISTS verify_until TIMESTAMPTZ;
 CREATE TABLE IF NOT EXISTS _msb_dev_states (
   digest TEXT PRIMARY KEY, destination TEXT NOT NULL,

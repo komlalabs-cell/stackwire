@@ -29,6 +29,6 @@ jobs:
           node-version: '22'
       - run: npm install --workspace=apps/api --workspace=packages/sdk --ignore-scripts --no-audit --no-fund
       - run: npm run build:api && npm run build:sdk
-      - run: npm run test:api -- --no-file-parallelism --testTimeout 30000 --hookTimeout 30000
+      - run: npm test --workspace=apps/api -- --no-file-parallelism --testTimeout 30000 --hookTimeout 30000
       - name: Two API instances with PostgreSQL
         run: NODE_ENV=test node scripts/hosted-rehearsal.mjs

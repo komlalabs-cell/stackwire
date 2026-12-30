@@ -34,6 +34,18 @@ try {
   const login=await call(1,'/v1/auth/login',headers,credentials);
   await call(0,'/v1/auth/me',{...headers,authorization:'Bearer '+login.accessToken});
   console.log('Cross-instance sign-in and session passed');
+  await applyBlueprintToProject(db,p.id,'lms');
+  const service={'x-api-key':p.serviceKey};
+  const add=await call(0,'/v1/rest/courses',service,{title:'Initial'});
+  const row=add.data[0];
+  const edit=async i=>fetch(instances[i].url+'/v1/rest/courses?id=eq.'+row.id,{
+    method:'PATCH',headers:{...service,'content-type':'application/json','x-expected-updated-at':row.updated_at},
+    body:JSON.stringify({title:'Device '+i})});
+  const edits=await Promise.all([edit(0),edit(1)]);
+  assert.deepEqual(edits.map(r=>r.status).sort(),[200,409]);
+  const winner=(await edits.find(r=>r.status===200).json()).data[0];
+  assert.equal((await edits.find(r=>r.status===409).json()).serverRow.title,winner.title);
+  console.log('Concurrent device edits verified');
   await applyBlueprintToProject(db,p.id,'cbt');
   const table=projectSchemaName(p.id)+'.sw_exam_attempts';
   const answers=Array.from({length:50},(_,i)=>i%4);
@@ -70,7 +82,7 @@ try {
   const saved=await saveProjectBackupSnapshot(db,p.id,'CI','manual');
   const snap=(await db.query('SELECT snapshot FROM _msb_backups WHERE id=$1',[saved.id])).rows[0].snapshot;
   const result=await restoreSnapshotIntoProject(db,snap,target.id);
-  assert.equal(result.restoredRows,1500);
+  assert.equal(result.restoredRows,1501);
   const check=await db.query(`SELECT count(distinct receipt)::int AS n FROM ${projectSchemaName(target.id)}.sw_exam_attempts WHERE score=50`);
   assert.equal(check.rows[0].n,1500);
   console.log('Restored 1500 distinct graded receipts');

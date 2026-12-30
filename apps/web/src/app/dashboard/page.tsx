@@ -421,7 +421,7 @@ export default function DeveloperDashboardPage() {
         .catch((err) => setAuthError(err?.message ?? 'Invalid verification link'))
         .finally(() => window.history.replaceState({}, '', '/dashboard'));
     }
-    const oauthToken = params.get('devToken');
+    const oauthToken = new URLSearchParams(window.location.hash.slice(1)).get('devToken');
     if (oauthToken) {
       window.localStorage.setItem('msb_dev_token', oauthToken);
       setToken(oauthToken);
@@ -786,8 +786,9 @@ export default function DeveloperDashboardPage() {
           return;
         }
       } catch {
-        // Fallback if Stripe is not configured yet
+        flashStatus('Payment setup is unavailable. Your plan has not changed.');
       }
+      return;
     }
     const res = await devFetch<{ planTier: Developer['planTier']; limits: Developer['limits'] }>(
       '/v1/dev/upgrade',
@@ -949,16 +950,8 @@ export default function DeveloperDashboardPage() {
                     setAuthError('');
                     setAuthNotice('');
                     try {
-                      const res = await apiFetch<{ emailDelivered?: boolean; resetToken?: string }>(
-                        '/v1/dev/request-reset',
-                        { method: 'POST', body: JSON.stringify({ email }) }
-                      );
-                      if (res.resetToken) {
-                        setResetToken(res.resetToken);
-                        setAuthNotice('Reset token generated (email delivery key not set yet).');
-                      } else {
-                        setAuthNotice('If that email exists, a reset token has been sent.');
-                      }
+                      await apiFetch('/v1/dev/request-reset', {method:'POST',body:JSON.stringify({email})});
+                      setAuthNotice('If your account exists, check your email for a recovery code.');
                     } catch (err: any) {
                       setAuthError(err?.message ?? 'Could not request reset');
                     }
@@ -1338,13 +1331,8 @@ export default function DeveloperDashboardPage() {
                   );
                   if (res.sent) {
                     flashStatus('Confirmation email sent!');
-                  } else if (res.verificationToken) {
-                    await apiFetch('/v1/dev/verify-email', {
-                      method: 'POST',
-                      body: JSON.stringify({ token: res.verificationToken }),
-                    });
-                    setDev((prev) => (prev ? { ...prev, emailVerified: true } : prev));
-                    flashStatus('Email verified (instant dev mode)');
+                  } else {
+                    flashStatus('Email delivery unavailable. Check the API email configuration.');
                   }
                 } catch (err: any) {
                   flashStatus(err?.message ?? 'Could not send confirmation email');

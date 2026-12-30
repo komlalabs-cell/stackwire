@@ -135,7 +135,7 @@ export async function buildApp(options: BuildAppOptions) {
   // Shared across serverless instances. Use a separate account budget even behind a relay.
   app.addHook('preValidation', async (request, reply) => {
     const path = request.routeOptions.url || '';
-    if (request.method !== 'POST' || !/^\/v1\/(auth\/|dev\/(login|signup))/.test(path)) return;
+    if (request.method !== 'POST' || !/^\/v1\/(auth\/|dev\/(login|signup|request-reset|reset-password|verify-email|resend-verification))/.test(path)) return;
     reply.header('Cache-Control','no-store');
     const body = (request.body ?? {}) as Record<string,unknown>;
     const subject = String(body.email || body.phone || '').trim().toLowerCase().slice(0,320);

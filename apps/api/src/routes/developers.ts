@@ -1,3 +1,7 @@
+import { getCanonicalWebUrl,getCanonicalApiUrl } from '../utils/release.js';
+import { verifiedGoogleIdentity } from '../utils/login-security.js';
+import { createHash } from 'node:crypto';
+const digest=(value:string)=>createHash('sha256').update(value).digest('hex');
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
@@ -18,6 +22,7 @@ interface DevRow {
   plan_tier: 'free' | 'pro' | 'custom';
   email_verified?: boolean;
   verification_token?: string;
+  session_epoch:string;
   reset_token?: string;
   reset_token_expires?: string | null;
   created_at: string;
@@ -89,15 +94,15 @@ export function registerDeveloperRoutes(
     }
     try {
       const decoded = verifyToken(auth.slice(7).trim(), config.jwtSecret);
-      if (decoded.projectId !== '__platform_dev__') {
+      if (decoded.projectId !== '__platform_dev__' || decoded.type!=='access') {
         reply.code(401).send({ error: 'Invalid developer token' });
         return null;
       }
       const res = await db.query<DevRow>(`SELECT * FROM _msb_developers WHERE id = $1 LIMIT 1`, [
         decoded.sub,
       ]);
-      if (!res.rows[0]) {
-        reply.code(401).send({ error: 'Developer account not found' });
+      if (!res.rows[0] || res.rows[0].session_epoch!==(decoded.sid??'')) {
+        reply.code(401).send({ error: 'Sign in again' });
         return null;
       }
       return res.rows[0];
@@ -110,7 +115,7 @@ export function registerDeveloperRoutes(
   function signDevToken(dev: DevRow) {
     return signToken(
       {
-        sub: dev.id,
+        sub: dev.id, sid:dev.session_epoch,
         projectId: '__platform_dev__',
         email: dev.email,
         role: dev.plan_tier,
@@ -140,17 +145,17 @@ export function registerDeveloperRoutes(
     }
     const id = randomUUID();
     const email = parsed.data.email.toLowerCase().trim();
-    const initialTier: 'free' | 'custom' = isUnlimitedDemoEmail(email) ? 'custom' : 'free';
+    const initialTier='free';
     const verificationToken = randomBytes(20).toString('hex');
-    const origin = String(request.headers.origin ?? process.env.WEB_APP_URL ?? 'https://web-topaz-one-56paatjo65.vercel.app').replace(/\/$/, '');
+    const origin=getCanonicalWebUrl();
     const verifyLink = `${origin}/dashboard?verifyToken=${encodeURIComponent(verificationToken)}`;
 
     try {
       const res = await db.query<DevRow>(
-        `INSERT INTO _msb_developers (id, email, password_hash, full_name, plan_tier, email_verified, verification_token)
-         VALUES ($1, $2, $3, $4, $5, FALSE, $6)
+        `INSERT INTO _msb_developers (id, email, password_hash, full_name, plan_tier, email_verified, verification_token,verify_until)
+         VALUES ($1, $2, $3, $4, $5, FALSE, $6,NOW()+interval '1 day')
          RETURNING *`,
-        [id, email, hashPassword(parsed.data.password), parsed.data.fullName.trim(), initialTier, verificationToken]
+        [id, email, hashPassword(parsed.data.password), parsed.data.fullName.trim(), initialTier, digest(verificationToken)]
       );
       const dev = res.rows[0];
       const mail = await sendResendEmail(config.resendApiKey, {
@@ -162,7 +167,7 @@ export function registerDeveloperRoutes(
         developer: sanitizeDev(dev),
         token: signDevToken(dev),
         verificationEmailSent: mail.sent,
-        ...(!config.resendApiKey ? { verificationToken } : {}),
+  
       });
     } catch (err: any) {
       if (err?.code === '23505') {
@@ -180,9 +185,9 @@ export function registerDeveloperRoutes(
     const res = await db.query<DevRow>(
       `UPDATE _msb_developers
        SET email_verified = TRUE, verification_token = ''
-       WHERE verification_token = $1
+       WHERE verification_token = $1 AND verify_until>NOW()
        RETURNING *`,
-      [token.trim()]
+      [digest(token.trim())]
     );
     if (!res.rows[0]) {
       return reply.code(400).send({ error: 'Invalid or already used verification token' });
@@ -200,11 +205,11 @@ export function registerDeveloperRoutes(
       return reply.send({ alreadyVerified: true });
     }
     const verificationToken = randomBytes(20).toString('hex');
-    await db.query(`UPDATE _msb_developers SET verification_token = $1 WHERE id = $2`, [
-      verificationToken,
+    await db.query(`UPDATE _msb_developers SET verification_token = $1,verify_until=NOW()+interval '1 day' WHERE id = $2`, [
+      digest(verificationToken),
       dev.id,
     ]);
-    const origin = String(request.headers.origin ?? process.env.WEB_APP_URL ?? 'https://web-topaz-one-56paatjo65.vercel.app').replace(/\/$/, '');
+    const origin=getCanonicalWebUrl();
     const verifyLink = `${origin}/dashboard?verifyToken=${encodeURIComponent(verificationToken)}`;
     const mail = await sendResendEmail(config.resendApiKey, {
       to: dev.email,
@@ -213,13 +218,14 @@ export function registerDeveloperRoutes(
     });
     return reply.send({
       sent: mail.sent,
-      ...(!config.resendApiKey ? { verificationToken } : {}),
+
     });
   });
 
   app.post('/v1/dev/request-reset', async (request, reply) => {
     const { email = '' } = (request.body ?? {}) as { email?: string };
-    const cleanEmail = email.toLowerCase().trim();
+    if (!config.resendApiKey) return reply.code(503).send({error:'Password recovery requires configured email delivery'});
+    const cleanEmail = typeof email==='string'?email.toLowerCase().trim():'';
     if (!cleanEmail) {
       return reply.code(400).send({ error: 'Email is required' });
     }
@@ -227,22 +233,19 @@ export function registerDeveloperRoutes(
     if (!res.rows[0]) {
       return reply.send({ sent: true });
     }
-    const resetToken = randomBytes(16).toString('hex');
+    const resetToken = randomBytes(24).toString('hex');
     const expires = new Date(Date.now() + 60 * 60 * 1000).toISOString();
     await db.query(
       `UPDATE _msb_developers SET reset_token = $1, reset_token_expires = $2 WHERE id = $3`,
-      [resetToken, expires, res.rows[0].id]
+      [digest(resetToken), expires, res.rows[0].id]
     );
     const mail = await sendResendEmail(config.resendApiKey, {
       to: cleanEmail,
       subject: 'Reset your Stackwire Studio password',
       text: `Your Stackwire password reset token (valid for 1 hour):\n${resetToken}`,
     });
-    return reply.send({
-      sent: true,
-      emailDelivered: mail.sent,
-      ...(!config.resendApiKey ? { resetToken } : {}),
-    });
+    if (!mail.sent) await db.query("UPDATE _msb_developers SET reset_token='',reset_token_expires=NULL WHERE id=$1 AND reset_token=$2",[res.rows[0].id,digest(resetToken)]);
+    return reply.send({sent:true});
   });
 
   app.post('/v1/dev/reset-password', async (request, reply) => {
@@ -255,21 +258,12 @@ export function registerDeveloperRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ error: 'Valid token and password (min 6 chars) are required' });
     }
-    const res = await db.query<DevRow>(
-      `SELECT * FROM _msb_developers
-       WHERE reset_token = $1 AND reset_token_expires > NOW()
-       LIMIT 1`,
-      [parsed.data.token.trim()]
-    );
-    if (!res.rows[0]) {
-      return reply.code(400).send({ error: 'Invalid or expired reset token' });
-    }
-    await db.query(
-      `UPDATE _msb_developers
-       SET password_hash = $1, reset_token = '', reset_token_expires = NULL
-       WHERE id = $2`,
-      [hashPassword(parsed.data.newPassword), res.rows[0].id]
-    );
+    const token=digest(parsed.data.token.trim());
+    const valid=await db.query('SELECT id FROM _msb_developers WHERE reset_token=$1 AND reset_token_expires>NOW()',[token]);
+    if (!valid.rows.length) return reply.code(400).send({error:'Invalid or expired reset token'});
+    const changed=await db.query(`UPDATE _msb_developers SET password_hash=$1, reset_token='',reset_token_expires=NULL,session_epoch=$2
+      WHERE reset_token=$3 AND reset_token_expires>NOW() RETURNING id`,[hashPassword(parsed.data.newPassword),randomUUID(),token]);
+    if (!changed.rows.length) return reply.code(400).send({error:'Invalid or expired reset token'});
     return reply.send({ reset: true });
   });
 
@@ -414,6 +408,7 @@ export function registerDeveloperRoutes(
     const dev = await requireDevJwt(request, reply);
     if (!dev) return;
     const { planTier = 'pro' } = (request.body ?? {}) as { planTier?: 'free' | 'pro' | 'custom' };
+    if (planTier!=='free') return reply.code(403).send({error:'Paid plans require confirmed payment'});
     await db.query(`UPDATE _msb_developers SET plan_tier = $1 WHERE id = $2`, [planTier, dev.id]);
     await db.query(`UPDATE _msb_projects SET plan_tier = $1 WHERE developer_id = $2`, [planTier, dev.id]);
     return reply.send({
@@ -438,6 +433,7 @@ export function registerDeveloperRoutes(
 
   app.get('/v1/dev/google', async (request, reply) => {
     const { redirectTo = '' } = (request.query ?? {}) as { redirectTo?: string };
+    if (redirectTo && redirectTo!==getCanonicalWebUrl()+'/dashboard') return reply.code(400).send({error:'Use the configured dashboard URL'});
     const sRes = await db.query<{ google_client_id: string }>(
       `SELECT google_client_id FROM _msb_site_settings WHERE id = 1`
     );
@@ -452,8 +448,11 @@ export function registerDeveloperRoutes(
         error: 'Google OAuth Client ID is not configured yet. Add it in Admin Settings.',
       });
     }
-    const callbackUrl = `${request.protocol}://${request.hostname}/v1/dev/google/callback`;
-    const state = Buffer.from(JSON.stringify({ redirectTo })).toString('base64url');
+    const callbackUrl = `${getCanonicalApiUrl(request)}/v1/dev/google/callback`;
+    const state=randomBytes(32).toString('base64url'), browser=randomBytes(32).toString('base64url');
+    await db.query('DELETE FROM _msb_dev_states WHERE expires_at<NOW()');
+    await db.query('INSERT INTO _msb_dev_states(digest,destination) VALUES ($1,$2)',[digest(state+':'+browser),redirectTo]);
+    reply.header('Set-Cookie','__Host-sw_dev='+browser+'; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=300');
     const url = new URL('https://accounts.google.com/o/oauth2/v2/auth');
     url.searchParams.set('client_id', clientId);
     url.searchParams.set('redirect_uri', callbackUrl);
@@ -467,20 +466,21 @@ export function registerDeveloperRoutes(
     const { code = '', state = '' } = (request.query ?? {}) as { code?: string; state?: string };
     if (!code) return reply.code(400).send({ error: 'Missing Google OAuth code' });
 
-    let redirectTo = '';
-    try {
-      redirectTo = (JSON.parse(Buffer.from(state, 'base64url').toString('utf8')) as any).redirectTo ?? '';
-    } catch {
-      // ignore
-    }
-
+    const browser=request.headers.cookie?.match(/(?:^|; *)__Host-sw_dev=([A-Za-z0-9_-]{43})(?:;|$)/)?.[1];
+    if (!browser || typeof state!=='string' || state.length!==43) return reply.code(400).send({error:'Invalid OAuth state'});
+    const login=(await db.query<{destination:string}>('DELETE FROM _msb_dev_states WHERE digest=$1 AND expires_at>NOW() RETURNING destination',
+      [digest(state+':'+browser)])).rows[0];
+    if (!login || (login.destination && login.destination!==getCanonicalWebUrl()+'/dashboard'))
+      return reply.code(400).send({error:'Invalid or expired OAuth state'});
+    const redirectTo=login.destination;
+    reply.header('Set-Cookie','__Host-sw_dev=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0');
     const sRes = await db.query<{ google_client_id: string; google_client_secret: string }>(
       `SELECT google_client_id, google_client_secret FROM _msb_site_settings WHERE id = 1`
     );
     const clientId = process.env.GOOGLE_CLIENT_ID || sRes.rows[0]?.google_client_id || '';
     const clientSecret =
       process.env.GOOGLE_CLIENT_SECRET || sRes.rows[0]?.google_client_secret || '';
-    const callbackUrl = `${request.protocol}://${request.hostname}/v1/dev/google/callback`;
+    const callbackUrl = `${getCanonicalApiUrl(request)}/v1/dev/google/callback`;
 
     const tokenResp = await fetch('https://oauth2.googleapis.com/token', {
       method: 'POST',
@@ -502,7 +502,7 @@ export function registerDeveloperRoutes(
     );
     if (!infoResp.ok) return reply.code(401).send({ error: 'Google ID token invalid' });
     const profile = (await infoResp.json()) as { email?: string; name?: string };
-    if (!profile.email) return reply.code(400).send({ error: 'Google account missing email' });
+    if (!profile.email || !verifiedGoogleIdentity(profile,clientId)) return reply.code(400).send({ error: 'Google account missing email' });
 
     const email = profile.email.toLowerCase().trim();
     const existing = await db.query<DevRow>(`SELECT * FROM _msb_developers WHERE email = $1 LIMIT 1`, [
@@ -522,7 +522,7 @@ export function registerDeveloperRoutes(
     const token = signDevToken(dev);
     if (redirectTo) {
       const dest = new URL(redirectTo);
-      dest.searchParams.set('devToken', token);
+      dest.hash=new URLSearchParams({devToken:token}).toString();
       return reply.redirect(dest.toString());
     }
     return reply.send({ developer: sanitizeDev(dev), token });

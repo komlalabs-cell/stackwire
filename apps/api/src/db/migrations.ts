@@ -196,6 +196,16 @@ CREATE TABLE IF NOT EXISTS _msb_developers (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE _msb_developers ADD COLUMN IF NOT EXISTS session_epoch TEXT NOT NULL DEFAULT '';
+ALTER TABLE _msb_developers ADD COLUMN IF NOT EXISTS verify_until TIMESTAMPTZ;
+CREATE TABLE IF NOT EXISTS _msb_dev_states (
+  digest TEXT PRIMARY KEY, destination TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL DEFAULT NOW()+interval '5 minutes'
+);
+CREATE TABLE IF NOT EXISTS _msb_payment_receipts (
+  event_id TEXT PRIMARY KEY, processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE TABLE IF NOT EXISTS _msb_storage_blobs (
   id UUID PRIMARY KEY,
   project_id UUID NOT NULL REFERENCES _msb_projects(id) ON DELETE CASCADE,

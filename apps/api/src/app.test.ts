@@ -1,3 +1,4 @@
+import {createHmac, randomUUID} from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -860,8 +861,7 @@ describe('My Super Base Phase 1 & 2 API', () => {
       headers: { authorization: `Bearer ${devToken}` },
       payload: { planTier: 'pro' },
     });
-    expect(upg.statusCode).toBe(200);
-    expect(upg.json().limits.priceMonthlyUsd).toBe(19);
+    expect(upg.statusCode).toBe(403);
 
     // /llms.txt + Developer-scoped MCP via serviceKey
     const llms = await app.inject({ method: 'GET', url: '/llms.txt' });
@@ -916,15 +916,23 @@ describe('My Super Base Phase 1 & 2 API', () => {
 
     // Stripe webhook upgrades developer planTier
     const devId = devSignup.json().developer.id;
-    const webhookRes = await app.inject({
-      method: 'POST',
-      url: '/v1/billing/stripe-webhook',
-      payload: {
-        type: 'checkout.session.completed',
-        data: { object: { metadata: { developerId: devId, planTier: 'custom' } } },
-      },
-    });
-    expect(webhookRes.statusCode).toBe(200);
+    const secret=randomUUID();
+    const original=process.env.STRIPE_WEBHOOK_SECRET;
+    process.env.STRIPE_WEBHOOK_SECRET=secret;
+    try {
+      const payload=JSON.stringify({id:randomUUID(),type:'checkout.session.completed',
+        data:{object:{mode:'subscription',payment_status:'paid',metadata:{developerId:devId,planTier:'custom'}}}},null,2);
+      const timestamp=Math.floor(Date.now()/1000);
+      const sig=createHmac('sha256',secret).update(timestamp+'.'+payload).digest('hex');
+      const webhook=(signature:string)=>app.inject({method:'POST',url:'/v1/billing/stripe-webhook',
+        headers:{'content-type':'application/json','stripe-signature':signature},payload});
+      expect((await webhook('')).statusCode).toBe(400);
+      expect((await webhook('t='+timestamp+',v1='+sig)).statusCode).toBe(200);
+      expect((await webhook('t='+timestamp+',v1='+sig)).statusCode).toBe(200);
+    } finally {
+      if (original===undefined) delete process.env.STRIPE_WEBHOOK_SECRET;
+      else process.env.STRIPE_WEBHOOK_SECRET=original;
+    }
 
     const meAfter = await app.inject({
       method: 'GET',
@@ -1284,3 +1292,4 @@ describe('My Super Base Phase 1 & 2 API', () => {
     expect(inviteRes.json().user.role).toBe('staff');
   });
 });
+

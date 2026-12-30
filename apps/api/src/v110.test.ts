@@ -106,3 +106,20 @@ it('reports only configured usage prices and restricts instance metrics',async()
   expect((await api('/v1/platform/readiness')).statusCode).toBe(401);
   expect((await api('/v1/platform/readiness','GET',undefined,p.anonKey,{'x-admin-secret':adminSecret})).statusCode).toBe(200);
 });
+
+it('requires delivery for Studio reset and revokes existing Studio sessions after one successful reset',async()=>{
+  const account={email:randomUUID()+'@example.invalid',password:'fixture-password'};
+  const registered=await api('/v1/dev/signup','POST',account);
+  expect(registered.json().verificationToken).toBeUndefined();
+  const headers={authorization:'Bearer '+registered.json().token};
+  const response=await api('/v1/dev/request-reset','POST',{email:account.email});
+  expect(response.statusCode).toBe(503);
+  expect(response.json().resetToken).toBeUndefined();
+  const {createHash}=await import('node:crypto');
+  const token=randomUUID();
+  await db.query("UPDATE _msb_developers SET reset_token=$1,reset_token_expires=NOW()+interval '1 hour' WHERE email=$2",
+    [createHash('sha256').update(token).digest('hex'),account.email]);
+  const consume=()=>api('/v1/dev/reset-password','POST',{token,newPassword:'new-test-password'});
+  expect((await Promise.all([consume(),consume()])).map(r=>r.statusCode).sort()).toEqual([200,400]);
+  expect((await api('/v1/dev/me','GET',undefined,p.anonKey,headers)).statusCode).toBe(401);
+});

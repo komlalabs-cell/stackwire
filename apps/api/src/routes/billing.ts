@@ -1,3 +1,4 @@
+import {getCanonicalWebUrl} from '../utils/release.js';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import type { AppConfig } from '../config.js';
@@ -25,7 +26,8 @@ export function registerBillingRoutes(
     let devEmail = '';
     try {
       const decoded = verifyToken(auth.slice(7).trim(), config.jwtSecret);
-      if (decoded.projectId !== '__platform_dev__') {
+      if (decoded.projectId !== '__platform_dev__' || decoded.type!=='access' ||
+          !(await db.query("SELECT id FROM _msb_developers WHERE id=$1 AND session_epoch=$2",[decoded.sub,decoded.sid??''])).rows.length) {
         return reply.code(401).send({ error: 'Invalid developer token' });
       }
       devId = decoded.sub;
@@ -35,18 +37,17 @@ export function registerBillingRoutes(
     }
 
     const sRes = await db.query<BillingSettings>(
-      `SELECT brand_name, stripe_secret_key, stripe_pro_price_id FROM _msb_site_settings WHERE id = 1`
+      `SELECT brand_name, stripe_secret_key, stripe_pro_price_id, stripe_webhook_secret FROM _msb_site_settings WHERE id = 1`
     );
     const settings = sRes.rows[0];
     const stripeKey = process.env.STRIPE_SECRET_KEY || settings?.stripe_secret_key || '';
-    if (!stripeKey) {
-      return reply.code(400).send({
-        error: 'Stripe is not configured yet. Add Stripe Secret Key in Admin Settings or pay via PayID/UPI.',
-      });
+    if (!stripeKey || !(process.env.STRIPE_WEBHOOK_SECRET || settings?.stripe_webhook_secret)) {
+      return reply.code(503).send({error:'Checkout requires billing and webhook configuration'});
     }
-
-    const { planTier = 'pro', successUrl = 'https://web-topaz-one-56paatjo65.vercel.app/dashboard?upgraded=1', cancelUrl = 'https://web-topaz-one-56paatjo65.vercel.app/dashboard' } =
-      (request.body ?? {}) as { planTier?: 'pro' | 'custom'; successUrl?: string; cancelUrl?: string };
+    const {planTier='pro'}=(request.body??{}) as {planTier?:string};
+    if (!['pro','custom'].includes(planTier)) return reply.code(400).send({error:'Invalid plan'});
+    const cancelUrl=getCanonicalWebUrl()+'/dashboard';
+    const successUrl=cancelUrl+'?upgraded=1';
 
     const unitAmountCents = planTier === 'custom' ? 4900 : 1900; // $19/mo Pro or $49/mo Custom
     const params = new URLSearchParams({
@@ -73,7 +74,7 @@ export function registerBillingRoutes(
     }
 
     const stripeResp = await fetch('https://api.stripe.com/v1/checkout/sessions', {
-      method: 'POST',
+      method: 'POST',signal:AbortSignal.timeout(10000),redirect:'error',
       headers: {
         Authorization: `Bearer ${stripeKey}`,
         'Content-Type': 'application/x-www-form-urlencoded',
@@ -82,54 +83,41 @@ export function registerBillingRoutes(
     });
 
     if (!stripeResp.ok) {
-      return reply.code(502).send({ error: `Stripe error: ${await stripeResp.text()}` });
+      return reply.code(502).send({ error: 'Payment provider rejected checkout' });
     }
     const session = (await stripeResp.json()) as { id: string; url: string };
     return reply.send({ sessionId: session.id, url: session.url });
   });
 
-  app.post('/v1/billing/stripe-webhook', async (request, reply) => {
-    const sigHeader = request.headers['stripe-signature'] as string | undefined;
-    const sRes = await db.query<BillingSettings>(
-      `SELECT stripe_webhook_secret FROM _msb_site_settings WHERE id = 1`
-    );
-    const webhookSecret =
-      process.env.STRIPE_WEBHOOK_SECRET || sRes.rows[0]?.stripe_webhook_secret || '';
-
-    const event = request.body as {
-      type?: string;
-      data?: { object?: { metadata?: { developerId?: string; planTier?: string } } };
-    };
-
-    if (webhookSecret && sigHeader) {
-      const parts = Object.fromEntries(
-        sigHeader.split(',').map((kv) => kv.split('=') as [string, string])
-      );
-      const rawBody = JSON.stringify(request.body);
-      const expected = createHmac('sha256', webhookSecret)
-        .update(`${parts.t}.${rawBody}`)
-        .digest('hex');
-      const a = Buffer.from(parts.v1 ?? '');
-      const b = Buffer.from(expected);
-      if (a.length !== b.length || !timingSafeEqual(a, b)) {
-        return reply.code(400).send({ error: 'Invalid Stripe webhook signature' });
+  // Parse raw bytes only inside this plugin. Signature verification must precede JSON parsing.
+  app.register(async scope=>{
+    scope.removeContentTypeParser('application/json');
+    scope.addContentTypeParser('application/json',{parseAs:'buffer',bodyLimit:1024*1024},(_req,body,done)=>done(null,body));
+    scope.post('/v1/billing/stripe-webhook',async (request,reply)=>{
+      const key=process.env.STRIPE_WEBHOOK_SECRET || (await db.query<BillingSettings>(
+        'SELECT stripe_webhook_secret FROM _msb_site_settings WHERE id=1')).rows[0]?.stripe_webhook_secret;
+      if (!key) return reply.code(503).send({error:'Billing verification is not configured'});
+      const parts=String(request.headers['stripe-signature']??'').split(',').map(v=>v.trim());
+      const stamp=parts.find(v=>v.startsWith('t='))?.slice(2)??'';
+      if (!Buffer.isBuffer(request.body) || !/^\d+$/.test(stamp) || Math.abs(Date.now()/1000-Number(stamp))>300)
+        return reply.code(400).send({error:'Invalid webhook timestamp or payload'});
+      const signature=createHmac('sha256',key).update(stamp+'.').update(request.body).digest();
+      if (!parts.some(v=>/^v1=[a-f0-9]{64}$/.test(v) && timingSafeEqual(Buffer.from(v.slice(3),'hex'),signature)))
+        return reply.code(400).send({error:'Invalid webhook signature'});
+      let event;
+      try {event=JSON.parse(request.body.toString('utf8'));} catch {return reply.code(400).send({error:'Invalid event'});}
+      const checkout=event?.data?.object;
+      if (event?.type==='checkout.session.completed' && checkout?.payment_status==='paid' && checkout.mode==='subscription') {
+        const {developerId,planTier}=checkout.metadata??{};
+        if (!event.id || !developerId || !['pro','custom'].includes(planTier)) return reply.code(400).send({error:'Invalid checkout metadata'});
+        await db.transaction(async tx=>{
+          const fresh=await tx.query('INSERT INTO _msb_payment_receipts(event_id) VALUES ($1) ON CONFLICT DO NOTHING RETURNING event_id',[event.id]);
+          if (!fresh.rows.length) return;
+          await tx.query('UPDATE _msb_developers SET plan_tier=$1 WHERE id=$2',[planTier,developerId]);
+          await tx.query('UPDATE _msb_projects SET plan_tier=$1 WHERE developer_id=$2',[planTier,developerId]);
+        });
       }
-    }
-
-    if (event?.type === 'checkout.session.completed') {
-      const meta = event.data?.object?.metadata;
-      if (meta?.developerId && meta?.planTier) {
-        await db.query(`UPDATE _msb_developers SET plan_tier = $1 WHERE id = $2`, [
-          meta.planTier,
-          meta.developerId,
-        ]);
-        await db.query(`UPDATE _msb_projects SET plan_tier = $1 WHERE developer_id = $2`, [
-          meta.planTier,
-          meta.developerId,
-        ]);
-      }
-    }
-
-    return reply.send({ received: true });
+      return reply.send({received:true});
+    });
   });
 }

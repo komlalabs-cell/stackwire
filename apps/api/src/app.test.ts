@@ -920,8 +920,8 @@ describe('My Super Base Phase 1 & 2 API', () => {
     const original=process.env.STRIPE_WEBHOOK_SECRET;
     process.env.STRIPE_WEBHOOK_SECRET=secret;
     try {
-      const payload=JSON.stringify({id:randomUUID(),type:'checkout.session.completed',
-        data:{object:{mode:'subscription',payment_status:'paid',metadata:{developerId:devId,planTier:'custom'}}}},null,2);
+      const payload=JSON.stringify({id:randomUUID(),created:Math.floor(Date.now()/1000),type:'checkout.session.completed',
+        data:{object:{subscription:'sub_'+randomUUID(),mode:'subscription',payment_status:'paid',metadata:{developerId:devId,planTier:'custom'}}}},null,2);
       const timestamp=Math.floor(Date.now()/1000);
       const sig=createHmac('sha256',secret).update(timestamp+'.'+payload).digest('hex');
       const webhook=(signature:string)=>app.inject({method:'POST',url:'/v1/billing/stripe-webhook',

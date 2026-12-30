@@ -271,7 +271,7 @@ export default function DeveloperDashboardPage() {
   const [renameValue, setRenameValue] = useState('');
   const [deleteConfirm, setDeleteConfirm] = useState('');
 
-  type Operations = {messages:{sms:number;wa:number;failures:number};usedBytes:number;backupBytes:number;
+  type Operations = {alerts?:string[];limit?:number;tier?:string;msg91?:boolean;whatsapp?:boolean;messages:{sms:number;wa:number;failures:number};usedBytes:number;backupBytes:number;
     dailyEstimateInr:number|null;archive:string;lastSnapshot:string|null;scheduled:boolean};
   type ApiHealth = {operations?:Operations;total:number;failed:number;avgLatencyMs:number;p50LatencyMs:number;p95LatencyMs:number;p99LatencyMs:number;successRate:number};
   const [health,setHealth]=useState<ApiHealth|null>(null);
@@ -306,7 +306,7 @@ export default function DeveloperDashboardPage() {
   useEffect(() => {
     fetch(`${API_BASE}/health`)
       .then((r) => (r.ok ? r.json() : null))
-      .then((data) => { if (data) setApiHealthInfo({ version: data.version, commit: data.commit }); })
+      .then((data) => { if (data) setApiHealthInfo({ version: data.version, commit: data.build }); })
       .catch(() => {});
   }, []);
 
@@ -881,7 +881,7 @@ export default function DeveloperDashboardPage() {
                     {apiHealthInfo?.version ? ` · API v${apiHealthInfo.version}` : ''}
                   </span>
                 </h1>
-                <p className={`text-xs ${t.muted}`}>Postgres, Auth, Storage, Realtime &amp; MCP</p>
+                <p className={`text-xs ${t.muted}`}>Postgres, Auth, Storage, Realtime &amp; MCP · <Link href="/status" className="underline">System status</Link></p>
               </div>
             </div>
             <div className={`flex rounded-lg border p-0.5 text-[11px] ${t.border}`}>
@@ -2778,6 +2778,16 @@ Use @stackwire/js: createClient('${API_BASE}', '${activeProj.anonKey}').`}
                             <div className={`mt-1 text-xl font-bold ${t.heading}`}>{avgMs} ms</div>
                           </div>
                         </div>
+                        {health.operations?.limit && <section className={`space-y-2 rounded-xl border p-4 text-xs ${t.card}`}>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <strong className="capitalize">{health.operations.tier} · File storage</strong>
+                            <Link className="underline" href="/status">View system status</Link>
+                          </div>
+                          <progress className="w-full accent-emerald-500" value={health.operations.usedBytes} max={health.operations.limit} />
+                          <p>{(health.operations.usedBytes/1048576).toFixed(2)} MiB used of {health.operations.limit/1073741824} GiB</p>
+                          <p className={t.muted}>Server configuration · MSG91 {health.operations.msg91?'present':'incomplete'} · WhatsApp {health.operations.whatsapp?'present':'incomplete'}</p>
+                          {health.operations.alerts?.map(alert=><p role="status" key={alert} className="text-amber-600">{alert}</p>)}
+                        </section>}
                         {health.operations && <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
                           <div className={`rounded-lg border p-3 space-y-2 ${t.subcard}`}>
                             <div className={t.muted}>Phone OTP · Accepted</div>

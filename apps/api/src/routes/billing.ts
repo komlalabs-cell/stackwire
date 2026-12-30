@@ -57,6 +57,9 @@ export function registerBillingRoutes(
       customer_email: devEmail,
       'metadata[developerId]': devId,
       'metadata[planTier]': planTier,
+      'subscription_data[metadata][developerId]': devId,
+      'subscription_data[metadata][planTier]': planTier,
+      'subscription_data[metadata][product]': 'stackwire',
     });
 
     if (planTier === 'pro' && settings?.stripe_pro_price_id) {
@@ -107,14 +110,46 @@ export function registerBillingRoutes(
       let event;
       try {event=JSON.parse(request.body.toString('utf8'));} catch {return reply.code(400).send({error:'Invalid event'});}
       const checkout=event?.data?.object;
-      if (event?.type==='checkout.session.completed' && checkout?.payment_status==='paid' && checkout.mode==='subscription') {
+      const paid=['checkout.session.completed','checkout.session.async_payment_succeeded'].includes(event?.type)
+        && checkout?.payment_status==='paid' && checkout.mode==='subscription';
+      const lifecycle=['customer.subscription.updated','customer.subscription.deleted'].includes(event?.type)
+        && checkout?.metadata?.product==='stackwire';
+      if (paid || lifecycle) {
         const {developerId,planTier}=checkout.metadata??{};
-        if (!event.id || !developerId || !['pro','custom'].includes(planTier)) return reply.code(400).send({error:'Invalid checkout metadata'});
+        const sub=paid?checkout.subscription:checkout.id;
+        const state=paid?'active':event.type==='customer.subscription.deleted'?'canceled':checkout.status;
+        if (typeof event.id!=='string' || !event.id || typeof developerId!=='string' ||
+            !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(developerId) ||
+            !['pro','custom'].includes(planTier) || typeof sub!=='string' || !sub.startsWith('sub_') ||
+            !Number.isSafeInteger(event.created) || typeof state!=='string')
+          return reply.code(400).send({error:'Invalid subscription metadata'});
         await db.transaction(async tx=>{
           const fresh=await tx.query('INSERT INTO _msb_payment_receipts(event_id) VALUES ($1) ON CONFLICT DO NOTHING RETURNING event_id',[event.id]);
           if (!fresh.rows.length) return;
-          await tx.query('UPDATE _msb_developers SET plan_tier=$1 WHERE id=$2',[planTier,developerId]);
-          await tx.query('UPDATE _msb_projects SET plan_tier=$1 WHERE developer_id=$2',[planTier,developerId]);
+          const developer=await tx.query('SELECT id FROM _msb_developers WHERE id=$1 FOR UPDATE',[developerId]);
+          if(!developer.rows.length) return;
+          // A late paid event cannot revive a deleted subscription. Each subscription
+          // needs proof of a paid checkout before it can confer any entitlement.
+          const record=await tx.query<{paid:boolean}>(`
+            INSERT INTO _msb_subscriptions AS s(subscription_id,developer_id,tier,paid,state,event_time)
+            VALUES ($1,$2,$3,$4,$5,$6)
+            ON CONFLICT(subscription_id) DO UPDATE SET
+              paid=s.paid OR excluded.paid,
+              state=CASE WHEN s.state='canceled' OR excluded.state='canceled' THEN 'canceled'
+                         WHEN excluded.event_time>s.event_time OR
+                           (excluded.event_time=s.event_time AND NOT excluded.paid)
+                         THEN excluded.state ELSE s.state END,
+              event_time=greatest(s.event_time,excluded.event_time)
+            WHERE s.developer_id=excluded.developer_id AND s.tier=excluded.tier
+            RETURNING paid`,[sub,developerId,planTier,paid,state,event.created]);
+          if(!record.rows[0]?.paid) return;
+          const plans=await tx.query<{tier:string}>(`
+            SELECT tier FROM _msb_subscriptions WHERE developer_id=$1 AND paid
+             AND state IN ('active','trialing','past_due')
+             ORDER BY (tier='custom') DESC LIMIT 1`,[developerId]);
+          const tier=plans.rows[0]?.tier??'free';
+          await tx.query('UPDATE _msb_developers SET plan_tier=$1 WHERE id=$2',[tier,developerId]);
+          await tx.query('UPDATE _msb_projects SET plan_tier=$1 WHERE developer_id=$2',[tier,developerId]);
         });
       }
       return reply.send({received:true});

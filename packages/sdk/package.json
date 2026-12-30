@@ -1,6 +1,6 @@
 {
   "name": "@stackwire/js",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Official Stackwire Cloud SDK — PostgreSQL REST, Auth/OTP/MFA, Storage, Distributed Realtime (WS/SSE), Offline-First Sync, and Supabase Compatibility Mode.",
   "license": "MIT",
   "type": "module",
@@ -16,6 +16,11 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
       "require": "./dist/cjs/index.cjs"
+    },
+    "./server": {
+      "types": "./dist/server.d.ts",
+      "import": "./dist/server.js",
+      "require": "./dist/cjs/server.cjs"
     }
   },
   "keywords": [
@@ -34,10 +39,9 @@
     "access": "public"
   },
   "scripts": {
-    "build": "tsc && tsc -p tsconfig.cjs.json && node -e \"const fs=require('fs'); for (const f of ['index','offline']) { const p='dist/cjs/'+f+'.js'; if (fs.existsSync(p)) { let s=fs.readFileSync(p,'utf8').replace(/\\.\\/offline\\.js/g,'./offline.cjs'); fs.writeFileSync('dist/cjs/'+f+'.cjs', s); fs.unlinkSync(p); } }\""
+    "build": "tsc && tsc -p tsconfig.cjs.json && node -e \"const fs=require('fs'); for (const f of ['index','offline','server']) { const p='dist/cjs/'+f+'.js'; if (fs.existsSync(p)) { let s=fs.readFileSync(p,'utf8').replace(/\\.\\/offline\\.js/g,'./offline.cjs'); fs.writeFileSync('dist/cjs/'+f+'.cjs', s); fs.unlinkSync(p); } }\""
   },
   "devDependencies": {
     "typescript": "^5.8.2"
   }
 }
-

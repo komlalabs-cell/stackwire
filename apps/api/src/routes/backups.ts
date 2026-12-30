@@ -1,3 +1,4 @@
+import {notifyOperations,poolAlerts} from '../utils/monitoring.js';
 import {archiveStore,writeArchive} from '../utils/archive.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
@@ -269,7 +270,12 @@ export function registerBackupRoutes(
         if (saved.archiveState==='failed') failures++;
       } catch { failures++; }
     }
-    return reply.code(failures?503:200).send({ok:!failures,backedUpProjects:count,archived,failures,date:stamp});
+    const errors=await db.query<{n:number}>(
+      "SELECT count(*)::int AS n FROM _msb_logs WHERE status_code>=500 AND created_at>NOW()-interval '24 hours'");
+    const notification=await notifyOperations({backupFailures:failures,serverErrors:errors.rows[0].n,
+      poolAlerts:poolAlerts(db.poolStats?.()).length});
+    const ok=!failures && !['failed','invalid'].includes(notification);
+    return reply.code(ok?200:503).send({ok,backedUpProjects:count,archived,failures,date:stamp,notification});
   });
 }
 

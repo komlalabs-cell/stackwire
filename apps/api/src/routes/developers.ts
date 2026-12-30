@@ -35,7 +35,7 @@ const signupSchema = z.object({
 });
 
 function isUnlimitedDemoEmail(email: string): boolean {
-  const configured = (process.env.UNLIMITED_DEMO_EMAILS ?? 'avitsolutionstech@gmail.com')
+  const configured = (process.env.UNLIMITED_DEMO_EMAILS ?? '')
     .split(',')
     .map((e) => e.trim().toLowerCase())
     .filter(Boolean);
@@ -192,7 +192,7 @@ export function registerDeveloperRoutes(
     if (!res.rows[0]) {
       return reply.code(400).send({ error: 'Invalid or already used verification token' });
     }
-    const upgraded = isUnlimitedDemoEmail(res.rows[0].email) && res.rows[0].plan_tier !== 'custom'
+    const upgraded = res.rows[0].email_verified && isUnlimitedDemoEmail(res.rows[0].email) && res.rows[0].plan_tier !== 'custom'
       ? (await db.query<DevRow>(`UPDATE _msb_developers SET plan_tier = 'custom' WHERE id = $1 RETURNING *`, [res.rows[0].id])).rows[0]
       : res.rows[0];
     return reply.send({ verified: true, developer: sanitizeDev(upgraded) });

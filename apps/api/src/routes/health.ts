@@ -1,3 +1,4 @@
+import {poolAlerts} from '../utils/monitoring.js';
 import type { FastifyInstance } from 'fastify';
 import type { DbClient } from '../db/client.js';
 import {
@@ -13,10 +14,21 @@ import {
 export const APP_VERSION = STACKWIRE_VERSION;
 
 export function registerHealthRoutes(app: FastifyInstance, db: DbClient, requireAdmin: (req:any,rep:any)=>Promise<unknown>) {
+  app.get('/status',async (_req,reply)=>{
+    reply.header('Cache-Control','no-store');
+    const checkedAt=new Date().toISOString();
+    try {
+      await db.query('SELECT 1');
+      return reply.send({api:'operational',database:'operational',checkedAt,version:STACKWIRE_VERSION});
+    } catch {
+      return reply.code(503).send({api:'operational',database:'unavailable',checkedAt,version:STACKWIRE_VERSION});
+    }
+  });
   app.get('/v1/platform/readiness',{preHandler:requireAdmin},async (_req,reply)=>{
     const start=performance.now();
     await db.query('SELECT 1');
-    return reply.send({databaseMs:Math.round(performance.now()-start),pool:db.poolStats?.()??null,
+    return reply.send({databaseMs:Math.round(performance.now()-start),pool:db.poolStats?.()??null,alerts:poolAlerts(db.poolStats?.()),
+      notificationConfigured:Boolean(process.env.STACKWIRE_ALERT_URL),
       uptimeSeconds:Math.floor(process.uptime()),schedulerConfigured:Boolean(process.env.CRON_SECRET)});
   });
   app.get('/', async (request, reply) => {

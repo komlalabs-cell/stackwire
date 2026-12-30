@@ -71,7 +71,10 @@ async function issueTokens(user: UserRow, jwtSecret: string, db: DbClient) {
 }
 async function writeSession(user: UserRow, jwtSecret: string, db: DbConnection) {
   const sid = randomUUID();
-  await db.query(`UPDATE _msb_users SET active_session_id = $1, last_login_at = NOW() WHERE id = $2`, [sid, user.id]);
+  const active=await db.query(`UPDATE _msb_users SET active_session_id=$1,last_login_at=NOW()
+    WHERE id=$2 AND project_id=$3 AND NOT is_disabled AND password_hash=$4 RETURNING id`,
+    [sid,user.id,user.project_id,user.password_hash]);
+  if(!active.rows.length) throw Object.assign(new Error('Account changed. Sign in again.'),{statusCode:401});
   const accessToken = signToken(
     {
       sub: user.id,
@@ -255,6 +258,11 @@ export function registerAuthRoutes(
 
         const refreshHash = createHash('sha256').update(parsed.data.refreshToken).digest('hex');
         const tokens = await db.transaction(async tx=>{
+          // Match password-reset lock order. Serialize rotation with single-device sign-in.
+          const owner=await tx.query(
+            'SELECT id FROM _msb_users WHERE id=$1 AND project_id=$2 AND NOT is_disabled FOR UPDATE',
+            [user.id,user.project_id]);
+          if(!owner.rows.length) return null;
           const consumed = await tx.query(
             `UPDATE _msb_auth_sessions SET revoked_at=NOW()
              WHERE project_id=$1 AND user_id=$2 AND refresh_hash=$3 AND id=$4
@@ -265,7 +273,11 @@ export function registerAuthRoutes(
           );
           if (!consumed.rows.length) return null;
           return writeSession(user,config.jwtSecret,tx);
+        }).catch((error:any)=>{
+          if(error.statusCode===401) return null;
+          return 'unavailable' as const;
         });
+        if(tokens==='unavailable') return reply.header('Retry-After','2').code(503).send({error:'Session renewal temporarily unavailable'});
         if (!tokens) return reply.code(401).send({error:'Session has been revoked or expired'});
         return reply.send({ user: sanitizeUser(user), ...tokens });
       } catch {

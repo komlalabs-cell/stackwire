@@ -2,13 +2,13 @@ name: Stackwire full exam QA
 on:
   workflow_dispatch:
   push:
-    branches: [stackwire-exam-qa]
+    branches: [stackwire-exam-qa, stackwire-120-rc]
 permissions:
   contents: read
 jobs:
   postgres:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 18
     services:
       postgres:
         image: postgres:16
@@ -48,3 +48,5 @@ jobs:
           node --input-type=module -e "import pg from 'pg'; const db=new pg.Client('postgres://postgres@127.0.0.1:5432/postgres'); await db.connect(); await db.query('CREATE DATABASE sw_candidate'); await db.end()"
           npm run build:api
           CANDIDATE=1 NODE_ENV=test node scripts/exam-1000.mjs
+      - run: node scripts/relay-check.mjs
+      - run: npm test --workspace=apps/api -- --no-file-parallelism --testTimeout 30000 --hookTimeout 30000

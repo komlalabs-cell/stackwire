@@ -1,3 +1,5 @@
+import {phoneReady,phoneAllowed} from '../utils/messaging.js';
+import {TIER_QUOTAS} from '../utils/quotas.js';
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import type { DbClient } from '../db/client.js';
@@ -34,8 +36,10 @@ export function registerLogRoutes(
     const projectId = request.project!.id;
     reply.header('Cache-Control','private, no-store');
     const [logsRes, slowRes, usersRes, otpRes, storageRes, backupRes, usageRes] = await Promise.all([
-      db.query<{total:number;failed:number;avg_ms:number;p50:number;p95:number;p99:number}>(
+      db.query<{total:number;failed:number;errors:number;limited:number;avg_ms:number;p50:number;p95:number;p99:number}>(
         `SELECT COUNT(*)::integer AS total, COUNT(*) FILTER (WHERE status_code>=400)::integer AS failed,
+          COUNT(*) FILTER (WHERE status_code>=500)::int AS errors,
+          COUNT(*) FILTER (WHERE status_code=429)::int AS limited,
           COALESCE(ROUND(AVG(duration_ms)),0)::integer AS avg_ms,
           COALESCE(percentile_disc(0.50) WITHIN GROUP (ORDER BY duration_ms),0) AS p50,
           COALESCE(percentile_disc(0.95) WITHIN GROUP (ORDER BY duration_ms),0) AS p95,
@@ -88,8 +92,18 @@ export function registerLogRoutes(
     const dailyEstimateInr=rates.every(n=>Number.isFinite(n)&&n>=0)
       ? Number((rates[0]*messages.sms+rates[1]*messages.wa+
         rates[2]*(usedBytes+Number(backup.bytes))/1073741824/30+rates[3]*totalRequests/1000).toFixed(2)) : null;
+    const tier=request.project!.plan_tier??'free';
+    const limit=(TIER_QUOTAS[tier as keyof typeof TIER_QUOTAS]??TIER_QUOTAS.free).maxStorageBytes;
+    const alerts:string[]=[];
+    if(logsRes.rows[0].errors) alerts.push(logsRes.rows[0].errors+' server errors in 24 hours');
+    if(logsRes.rows[0].limited) alerts.push(logsRes.rows[0].limited+' rate-limited project requests');
+    if(usedBytes>=limit*.8) alerts.push('File storage has reached 80% of the plan allowance');
+    if(messages.failures) alerts.push('Review failed verification messages');
+    if(!backup.latest || Date.now()-new Date(backup.latest).getTime()>36*3600000) alerts.push('No snapshot in the last 36 hours');
+    if(backup.state==='failed') alerts.push('Off-site archive verification failed');
     return reply.send({
-      operations:{messages,usedBytes,dailyEstimateInr,backupBytes:Number(backup.bytes),
+      operations:{tier,limit,alerts,
+        msg91:phoneAllowed(projectId)&&phoneReady('msg91'),whatsapp:phoneAllowed(projectId)&&phoneReady('whatsapp'),messages,usedBytes,dailyEstimateInr,backupBytes:Number(backup.bytes),
         archive:backup.state??'none',lastSnapshot:backup.latest,scheduled:Boolean(process.env.CRON_SECRET)},
       window: '24h',
       requests: {

@@ -98,6 +98,8 @@ export function buildOpenApiDocument(baseUrl: string) {
             properties:{revision:{type:'integer',minimum:0},submit:{type:'boolean'},answers:{type:'array',minItems:1,maxItems:500,items:{type:'integer',minimum:0,maximum:25,nullable:true}}}}}}},
           responses:{'200':{description:'Saved revision or final receipt'},'409':{description:'Stale, closed or submitted'}}}
       },
+      '/status': {get:{summary:'Current API and PostgreSQL status',security:[],responses:{
+        '200':{description:'API and database responded'},'503':{description:'Database unavailable'}}}},
       '/health': {
         get: {
           tags: ['System'],

@@ -202,6 +202,15 @@ CREATE TABLE IF NOT EXISTS _msb_dev_states (
   digest TEXT PRIMARY KEY, destination TEXT NOT NULL,
   expires_at TIMESTAMPTZ NOT NULL DEFAULT NOW()+interval '5 minutes'
 );
+CREATE TABLE IF NOT EXISTS _msb_subscriptions (
+  subscription_id TEXT PRIMARY KEY,
+  developer_id UUID NOT NULL REFERENCES _msb_developers(id) ON DELETE CASCADE,
+  tier TEXT NOT NULL CHECK(tier IN ('pro','custom')),
+  paid BOOLEAN NOT NULL DEFAULT FALSE,
+  state TEXT NOT NULL,
+  event_time BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_msb_subscription_owner ON _msb_subscriptions(developer_id);
 CREATE TABLE IF NOT EXISTS _msb_payment_receipts (
   event_id TEXT PRIMARY KEY, processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

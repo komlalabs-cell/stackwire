@@ -87,6 +87,8 @@ export function buildOpenApiDocument(baseUrl: string) {
       },
     },
     paths: {
+      '/v1/platform/readiness': {get:{summary:'Instance database pool and scheduler readiness',security:[{AdminSecretAuth:[]}],
+        responses:{'200':{description:'Current instance metrics'},'401':{description:'Admin access required'}}}},
       '/v1/cbt/attempts/{id}': {
         parameters:[{name:'id',in:'path',required:true,schema:{type:'string',format:'uuid'}}],
         get:{summary:'Resume assigned attempt',security:[{ApiKeyAuth:[],BearerAuth:[]}],

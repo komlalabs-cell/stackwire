@@ -1,5 +1,6 @@
 import {
   IndexedDbOfflineAdapter,
+  makeOpId,
   MemoryOfflineAdapter,
   OfflineManager,
   type OfflineOperation,
@@ -227,6 +228,8 @@ export class QueryBuilder<T = Record<string, unknown>> implements PromiseLike<Qu
 
   private async runSelect(): Promise<QueryResponse<T>> {
     const qs = this.buildQueryString();
+    const epoch=this.opts.offline.generation();
+    let received=false;
     const cacheKey = `${this.table}${qs}`;
     try {
       if (this.opts.offline.isEnabled() && !this.opts.offline.isOnline()) {
@@ -236,6 +239,7 @@ export class QueryBuilder<T = Record<string, unknown>> implements PromiseLike<Qu
       const res = await this.opts.fetchImpl(`${this.baseUrl}/v1/rest/${this.table}${qs}`, {
         headers: this.headers(),
       });
+      received=true;
       const json = (await res.json()) as { data?: T[]; count?: number; total?: number; error?: string; code?: string };
       if (!res.ok) {
         const err: StackwireError = { message: json.error ?? `Query failed (${res.status})`, status: res.status, code: json.code };
@@ -243,12 +247,12 @@ export class QueryBuilder<T = Record<string, unknown>> implements PromiseLike<Qu
         throw new Error(err.message);
       }
       const rows = Array.isArray(json.data) ? json.data : [];
-      if (this.opts.offline.isEnabled()) {
+      if (epoch===this.opts.offline.generation() && this.opts.offline.isEnabled()) {
         await this.opts.offline.cacheRead(cacheKey, rows);
       }
       return this.formatRows(rows, json.count, json.total);
     } catch (e: any) {
-      if (this.opts.offline.isEnabled()) {
+      if (!received && epoch===this.opts.offline.generation() && this.opts.offline.isEnabled()) {
         const cached = await this.opts.offline.getCachedRead<T[]>(cacheKey);
         if (cached) return this.formatRows(cached);
       }
@@ -264,12 +268,16 @@ export class QueryBuilder<T = Record<string, unknown>> implements PromiseLike<Qu
       const op = await this.opts.offline.enqueue({ kind: 'insert', table: this.table, payload: rows });
       return { data: (Array.isArray(rows) ? rows : [rows]) as T[], error: null, queuedOffline: true, operationId: op.id };
     }
+    const epoch=this.opts.offline.generation();
+    const operationId=makeOpId();
+    let received=false;
     try {
       const res = await this.opts.fetchImpl(`${this.baseUrl}/v1/rest/${this.table}`, {
         method: 'POST',
-        headers: this.headers(),
+        headers: this.headers(this.opts.offline.isEnabled()?{'x-idempotency-key':operationId}:{}),
         body: JSON.stringify(rows),
       });
+      received=true;
       const json = (await res.json()) as { data?: T[]; error?: string; code?: string };
       if (!res.ok) {
         const err: StackwireError = { message: json.error ?? `Insert failed (${res.status})`, status: res.status, code: json.code };
@@ -278,8 +286,8 @@ export class QueryBuilder<T = Record<string, unknown>> implements PromiseLike<Qu
       }
       return { data: json.data ?? [], error: null };
     } catch (e: any) {
-      if (this.opts.offline.isEnabled()) {
-        const op = await this.opts.offline.enqueue({ kind: 'insert', table: this.table, payload: rows });
+      if (!received && epoch===this.opts.offline.generation() && this.opts.offline.isEnabled()) {
+        const op = await this.opts.offline.enqueue({ kind: 'insert', table: this.table, payload: rows },operationId);
         return { data: (Array.isArray(rows) ? rows : [rows]) as T[], error: null, queuedOffline: true, operationId: op.id };
       }
       if (this.opts.compatibility === 'supabase') return { data: null, error: { message: e?.message ?? 'Insert failed' } };
@@ -320,12 +328,15 @@ export class QueryBuilder<T = Record<string, unknown>> implements PromiseLike<Qu
     }
     const extraHeaders: Record<string, string> = {};
     if (opts?.expectedUpdatedAt) extraHeaders['x-expected-updated-at'] = opts.expectedUpdatedAt;
+    const epoch=this.opts.offline.generation();
+    let received=false;
     try {
       const res = await this.opts.fetchImpl(`${this.baseUrl}/v1/rest/${this.table}${qs}`, {
         method: 'PATCH',
         headers: this.headers(extraHeaders),
         body: JSON.stringify(values),
       });
+      received=true;
       const json = (await res.json()) as { data?: T[]; error?: string; code?: string };
       if (!res.ok) {
         const err: StackwireError = { message: json.error ?? `Update failed (${res.status})`, status: res.status, code: json.code };
@@ -334,7 +345,7 @@ export class QueryBuilder<T = Record<string, unknown>> implements PromiseLike<Qu
       }
       return { data: json.data ?? [], error: null };
     } catch (e: any) {
-      if (this.opts.offline.isEnabled()) {
+      if (!received && epoch===this.opts.offline.generation() && this.opts.offline.isEnabled()) {
         const op = await this.opts.offline.enqueue({
           kind: 'update',
           table: this.table,

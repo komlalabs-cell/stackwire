@@ -15,6 +15,7 @@ export interface DbConnection {
 
 export interface DbClient extends DbConnection {
   transaction<T>(work: (connection: DbConnection) => Promise<T>): Promise<T>;
+  poolStats?(): {total:number;idle:number;waiting:number;max:number;errors:number};
   close(): Promise<void>;
 }
 
@@ -24,9 +25,15 @@ export async function createDbClient(options: {
   inMemory?: boolean;
 }): Promise<DbClient> {
   if (options.databaseUrl) {
-    const pool = new Pool({ connectionString: options.databaseUrl });
-    await pool.query('SELECT 1');
+    const configured=Number(process.env.STACKWIRE_POOL_MAX);
+    const max=Number.isInteger(configured) && configured>=1 && configured<=30 ? configured : 6;
+    const pool = new Pool({ connectionString: options.databaseUrl, max, idleTimeoutMillis:15000,
+      connectionTimeoutMillis:10000, keepAlive:true, application_name:'stackwire-api' });
+    let errors=0;
+    pool.on('error',()=>{ errors++; });
+    try { await pool.query('SELECT 1'); } catch(error) { await pool.end(); throw error; }
     return {
+      poolStats:()=>({total:pool.totalCount,idle:pool.idleCount,waiting:pool.waitingCount,max,errors}),
       async query<T = Record<string, unknown>>(sql: string, params: unknown[] = []) {
         const res = await pool.query(sql, params);
         return { rows: res.rows as T[], rowCount: res.rowCount ?? res.rows.length };
@@ -36,6 +43,7 @@ export async function createDbClient(options: {
       },
       async transaction<T>(work: (connection: DbConnection) => Promise<T>) {
         const client = await pool.connect();
+        let discard=false;
         try {
           await client.query('BEGIN');
           const result = await work({
@@ -50,10 +58,10 @@ export async function createDbClient(options: {
           await client.query('COMMIT');
           return result;
         } catch (error) {
-          await client.query('ROLLBACK');
+          try { await client.query('ROLLBACK'); } catch { discard=true; }
           throw error;
         } finally {
-          client.release();
+          client.release(discard);
         }
       },
       async close() {
@@ -99,3 +107,4 @@ export async function createDbClient(options: {
     },
   };
 }
+

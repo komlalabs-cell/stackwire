@@ -176,7 +176,7 @@ export function registerRestRoutes(
   });
   const hasTimestamp=coalesce(async (relation:string)=>{
     const r=await db.query(`SELECT 1 FROM pg_catalog.pg_attribute
-      WHERE attrelid=to_regclass($1) AND attname='updated_at' AND NOT attisdropped LIMIT 1`,[relation]);
+      WHERE attrelid=to_regclass($1) AND attname='updated_at' AND atttypid='timestamptz'::regtype AND NOT attisdropped LIMIT 1`,[relation]);
     return r.rows.length>0;
   });
 
@@ -361,6 +361,9 @@ export function registerRestRoutes(
       });
 
       const columns = Object.keys(rowsInput[0]);
+      if (request.keyRole!=='service' && columns.includes('updated_at')) {
+        return reply.code(400).send({error:'updated_at is server-managed'});
+      }
       if (columns.length === 0) {
         return reply.code(400).send({ error: 'Insert object must have at least one column' });
       }
@@ -393,6 +396,9 @@ export function registerRestRoutes(
               const ident = quoteIdent(column, 'column name');
               return `${ident} = EXCLUDED.${ident}`;
             });
+            if (!columns.includes('updated_at') && await hasTimestamp(quoteIdent(projectSchemaName(projectId),'schema')+'.'+tableIdent)) {
+              assignments.push(`updated_at=GREATEST(clock_timestamp(),${tableIdent}.updated_at+interval '1 millisecond')`);
+            }
             conflictSql = ` ON CONFLICT (${conflictCols.join(', ')}) DO UPDATE SET ${assignments.join(', ')}`;
           } else {
             conflictSql = ` ON CONFLICT (${conflictCols.join(', ')}) DO NOTHING`;
@@ -533,32 +539,27 @@ export function registerRestRoutes(
 
       const schemaIdent = quoteIdent(projectSchemaName(projectId), 'schema');
       const expectedUpdatedAt = String(request.headers['x-expected-updated-at'] ?? '').trim();
+      const timed = await hasTimestamp(schemaIdent+'.'+tableIdent);
+      if (timed && updateCols.includes('updated_at')) return reply.code(400).send({error:'updated_at is server-managed'});
+      if (timed) setClauses.push(`updated_at=GREATEST(clock_timestamp(),updated_at+interval '1 millisecond')`);
+      const values=[...params,...where.params];
+      let predicate=where.sql;
       if (expectedUpdatedAt) {
-        const checkWhere = buildWhereClause(query, 1, ownerFilter);
-        const currentRes = await db.query<Record<string, any>>(
-          `SELECT * FROM ${schemaIdent}.${tableIdent} ${checkWhere.sql} LIMIT 1`,
-          checkWhere.params
-        );
-        const currentRow = currentRes.rows[0];
-        if (currentRow && currentRow.updated_at) {
-          const serverTs = new Date(String(currentRow.updated_at)).toISOString();
-          const expectedTs = new Date(expectedUpdatedAt).toISOString();
-          if (serverTs !== expectedTs) {
-            return reply.code(409).send({
-              error: 'Record was modified on the server (version conflict)',
-              code: 'version_conflict',
-              serverRow: currentRow,
-            });
-          }
+        if (!timed || !Number.isFinite(Date.parse(expectedUpdatedAt)) || !/^eq\.[^,]+$/.test(String(query.id ?? ''))) {
+          return reply.code(400).send({error:'Versioned edits require an id equality filter and valid updated_at'});
         }
+        // Compare at the precision exposed by the JSON API within the UPDATE itself.
+        values.push(new Date(expectedUpdatedAt).toISOString());
+        predicate += ` AND date_trunc('milliseconds',updated_at)=$${values.length}::timestamptz`;
       }
-      if (!updateCols.includes('updated_at')) {
-        if (await hasTimestamp(schemaIdent+'.'+tableIdent)) {
-          setClauses.push(`"updated_at" = NOW()`);
-        }
+      const sql = `UPDATE ${schemaIdent}.${tableIdent} SET ${setClauses.join(', ')} ${predicate} RETURNING *`;
+      const res = await db.query(sql,values);
+      if (expectedUpdatedAt && !res.rows.length) {
+        const current=buildWhereClause(query,1,ownerFilter);
+        const now=await db.query(`SELECT * FROM ${schemaIdent}.${tableIdent} ${current.sql} LIMIT 1`,current.params);
+        return reply.code(409).send({error:'Reload before saving this edit',code:'version_conflict',
+          serverRow:readableRows(now.rows,policy,request)[0]});
       }
-      const sql = `UPDATE ${schemaIdent}.${tableIdent} SET ${setClauses.join(', ')} ${where.sql} RETURNING *`;
-      const res = await db.query(sql, [...params, ...where.params]);
       hub?.broadcast(projectId, `table:${table}`, {
         type: 'db_change',
         table,

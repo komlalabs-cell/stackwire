@@ -1,3 +1,4 @@
+import { consumeRecovery, allowedDestination } from '../utils/login-security.js';
 import { phoneReady, phoneAllowed, readTwilioStatus } from '../utils/messaging.js';
 import { createHash, createHmac, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
@@ -686,11 +687,12 @@ export function registerAuthAdvancedRoutes(
   app.post('/v1/auth/mfa/totp/enroll', { preHandler: middleware.requireUserJwt }, async (request, reply) => {
     const secret = generateTotpSecret();
     const recovery = generateRecoveryCodes(8);
-    await db.query(
+    const enrollment=await db.query(
       `UPDATE _msb_users SET totp_secret = $1, recovery_codes_hash = $2::jsonb, mfa_enabled = FALSE, updated_at = NOW()
-       WHERE id = $3 AND project_id = $4`,
+       WHERE id = $3 AND project_id = $4 AND NOT mfa_enabled RETURNING id`,
       [secret, JSON.stringify(recovery.hashed), request.authUser!.id, request.project!.id]
     );
+    if (!enrollment.rows.length) return reply.code(409).send({error:'MFA already enabled'});
     return reply.send({
       secret,
       otpauthUri: buildTotpUri(secret, request.authUser!.email),
@@ -709,9 +711,9 @@ export function registerAuthAdvancedRoutes(
     if (!secret || !verifyTotpCode(secret, parsed.data.code)) {
       return reply.code(401).send({ error: 'Invalid authenticator code' });
     }
-    await db.query(`UPDATE _msb_users SET mfa_enabled = TRUE, updated_at = NOW() WHERE id = $1`, [
-      request.authUser!.id,
-    ]);
+    const enabled=await db.query(`UPDATE _msb_users SET mfa_enabled=TRUE,updated_at=NOW() WHERE id=$1 AND totp_secret=$2 RETURNING id`,
+      [request.authUser!.id,secret]);
+    if (!enabled.rows.length) return reply.code(409).send({error:'Enrollment changed'});
     await recordAuthLog(db, {
       projectId: request.project!.id,
       userId: request.authUser!.id,
@@ -750,16 +752,7 @@ export function registerAuthAdvancedRoutes(
     if (user.totp_secret && verifyTotpCode(user.totp_secret, parsed.data.code)) {
       ok = true;
     } else if (Array.isArray(user.recovery_codes_hash)) {
-      const codeHash = createHash('sha256').update(parsed.data.code.trim().toUpperCase()).digest('hex');
-      const idx = user.recovery_codes_hash.indexOf(codeHash);
-      if (idx >= 0) {
-        const remaining = user.recovery_codes_hash.filter((_: string, i: number) => i !== idx);
-        await db.query(`UPDATE _msb_users SET recovery_codes_hash = $1::jsonb, updated_at = NOW() WHERE id = $2`, [
-          JSON.stringify(remaining),
-          user.id,
-        ]);
-        ok = true;
-      }
+      ok = await consumeRecovery(db,user.id,parsed.data.code);
     }
     if (!ok) {
       await recordAuthLog(db, { projectId: request.project!.id, userId: user.id, eventType: 'mfa_challenge_failed', ipAddress: request.ip, status: 'invalid' });
@@ -810,6 +803,9 @@ export function registerAuthAdvancedRoutes(
     const settings = await enforceAuthProviderEnabled(db, projectId, 'magic_link', reply);
     if (!settings) return;
 
+    const target=parsed.data.redirectTo || settings.site_url;
+    if (target && !allowedDestination(settings,target))
+      return reply.code(400).send({error:'Register the exact HTTPS redirect URL first'});
     const email = parsed.data.email.toLowerCase().trim();
     const rawToken = randomBytes(24).toString('base64url');
     const tokenHash = createHash('sha256').update(rawToken).digest('hex');
@@ -821,13 +817,14 @@ export function registerAuthAdvancedRoutes(
        VALUES ($1,$2,$3,'email','magic_link',$4,0,1,'sent',$5,$6)`,
       [randomUUID(), projectId, email, tokenHash, request.ip ?? '', expiresAt]
     );
-    const linkBase = (parsed.data.redirectTo || settings.site_url || 'https://stackwire-web.vercel.app').replace(/\/$/, '');
+    const destination=new URL(parsed.data.redirectTo || settings.site_url || 'https://stackwire-web.vercel.app');
+    destination.searchParams.set('magic_token',rawToken);
     const delivery = await sendEmailMessage(
       {
         provider: settings.email_provider,
         to: email,
         subject: 'Your Magic Sign-In Link',
-        text: `Sign in using this one-time link: ${linkBase}?magic_token=${rawToken}`,
+        text: `Sign in using this one-time link: ${destination.href}`,
       },
       config.resendApiKey
     );

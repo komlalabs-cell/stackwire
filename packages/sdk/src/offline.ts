@@ -76,6 +76,8 @@ export class IndexedDbOfflineAdapter implements OfflineStorageAdapter {
     const db = await this.openDb(ns);
     return new Promise((resolve, reject) => {
       const tx = db.transaction('kv', 'readonly');
+      tx.oncomplete = () => db.close();
+      tx.onabort = () => {db.close();reject(tx.error)};
       const req = tx.objectStore('kv').get(key);
       req.onsuccess = () => resolve((req.result as T) ?? null);
       req.onerror = () => reject(req.error);
@@ -87,7 +89,8 @@ export class IndexedDbOfflineAdapter implements OfflineStorageAdapter {
     return new Promise((resolve, reject) => {
       const tx = db.transaction('kv', 'readwrite');
       tx.objectStore('kv').put(val, key);
-      tx.oncomplete = () => resolve();
+      tx.oncomplete = () => {db.close();resolve()};
+      tx.onabort = () => {db.close();reject(tx.error)};
       tx.onerror = () => reject(tx.error);
     });
   }
@@ -109,13 +112,14 @@ export class IndexedDbOfflineAdapter implements OfflineStorageAdapter {
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction('kv', 'readwrite');
       tx.objectStore('kv').clear();
-      tx.oncomplete = () => resolve();
+      tx.oncomplete = () => {db.close();resolve()};
+      tx.onabort = () => {db.close();reject(tx.error)};
       tx.onerror = () => reject(tx.error);
     });
   }
 }
 
-function makeOpId(): string {
+export function makeOpId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID();
   }
@@ -142,6 +146,18 @@ export class OfflineManager {
     const saved = this.writes.then(() => adapter.saveQueue(ns, snapshot));
     this.writes = saved.catch(() => {});
     return saved;
+  }
+  // Coordinate IndexedDB read-modify-write across tabs. Custom adapters own their locking.
+  private async exclusive<T>(work:()=>Promise<T>):Promise<T> {
+    if (!(this.adapter instanceof IndexedDbOfflineAdapter) || typeof navigator==='undefined' || !navigator.locks)
+      return work();
+    const ns=this.namespace, epoch=this.epoch;
+    return await navigator.locks.request('sw-offline-'+ns, async()=>{
+      const queue=await this.adapter.loadQueue(ns);
+      if (epoch!==this.epoch) throw new Error('Account changed during sync');
+      this.queue=queue;
+      return work();
+    });
   }
   private maxQueueSize = 500;
   private boundOnline?: () => void;
@@ -176,6 +192,8 @@ export class OfflineManager {
     this.online = isOnline;
     this.emit();
   }
+
+  generation() { return this.epoch; }
 
   isEnabled(): boolean {
     return this.enabled;
@@ -263,13 +281,17 @@ export class OfflineManager {
     }
   }
 
-  async enqueue(op: Omit<OfflineOperation, 'id' | 'createdAt' | 'attempts' | 'status'>): Promise<OfflineOperation> {
+  async enqueue(op: Omit<OfflineOperation, 'id' | 'createdAt' | 'attempts' | 'status'>, id=makeOpId()): Promise<OfflineOperation> {
+    return this.exclusive(()=>this.append(op,id));
+  }
+
+  private async append(op:Omit<OfflineOperation,'id'|'createdAt'|'attempts'|'status'>,id:string) {
     if (this.queue.length >= this.maxQueueSize) {
       throw new Error(`Offline queue limit (${this.maxQueueSize}) reached`);
     }
     const entry: OfflineOperation = {
       ...op,
-      id: makeOpId(),
+      id,
       createdAt: new Date().toISOString(),
       attempts: 0,
       status: 'pending',
@@ -291,6 +313,10 @@ export class OfflineManager {
   }
 
   async sync(): Promise<{ synced: number; conflicts: number; remaining: number }> {
+    return this.exclusive(()=>this.drain());
+  }
+
+  private async drain() {
     if (!this.enabled || this.syncing || !this.online) {
       return { synced: 0, conflicts: this.getConflicts().length, remaining: this.getPendingOperations().length };
     }
@@ -356,6 +382,12 @@ export class OfflineManager {
   }
 
   async resolveConflict(opId: string, resolution: 'keep_server' | 'force_local'): Promise<boolean> {
+    const resolved=await this.exclusive(()=>this.resolveEntry(opId,resolution));
+    if (resolved && resolution==='force_local' && this.online) await this.sync();
+    return resolved;
+  }
+
+  private async resolveEntry(opId:string,resolution:'keep_server'|'force_local') {
     if (this.syncing) return false;
     const idx = this.queue.findIndex((o) => o.id === opId && o.status === 'conflict');
     if (idx < 0) return false;
@@ -373,9 +405,7 @@ export class OfflineManager {
     }
     await this.persist();
     this.emit();
-    if (resolution === 'force_local' && this.online) {
-      await this.sync();
-    }
+
     return true;
   }
 
@@ -383,7 +413,10 @@ export class OfflineManager {
     this.epoch++;
     this.queue = [];
     const adapter = this.adapter, ns = this.namespace;
-    const clear = this.writes.then(() => adapter.clearNamespace(ns));
+    const clear = this.writes.then(async () =>
+      adapter instanceof IndexedDbOfflineAdapter && typeof navigator!=='undefined' && navigator.locks
+        ? await navigator.locks.request('sw-offline-'+ns,()=>adapter.clearNamespace(ns))
+        : adapter.clearNamespace(ns));
     this.writes = clear.catch(() => {});
     await clear;
     this.emit();

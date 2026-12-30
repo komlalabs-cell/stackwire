@@ -43,7 +43,7 @@ export async function buildApp(options: BuildAppOptions) {
     inMemory: inMemoryDb,
   });
 
-  await runMigrations(db);
+  try { await runMigrations(db); } catch (error) { await db.close(); throw error; }
 
   const app = Fastify({ logger, trustProxy: Boolean(process.env.VERCEL), bodyLimit: 10 * 1024 * 1024 });
   const allowedOrigins = (process.env.CORS_ALLOWED_ORIGINS ?? '')
@@ -57,9 +57,10 @@ export async function buildApp(options: BuildAppOptions) {
 
   // Strict Security Headers
   app.addHook('onSend', async (_request, reply, payload) => {
+    if (!reply.hasHeader('Cache-Control')) reply.header('Cache-Control','private, no-store');
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('X-Frame-Options', 'DENY');
-    reply.header('Referrer-Policy', 'strict-origin-when-cross-origin');
+    reply.header('Referrer-Policy', 'no-referrer');
     reply.header('Permissions-Policy', 'camera=(self), microphone=(self), geolocation=()');
     reply.header('Strict-Transport-Security', 'max-age=63072000; includeSubDomains; preload');
     return payload;
@@ -134,7 +135,7 @@ export async function buildApp(options: BuildAppOptions) {
   // Shared across serverless instances. Use a separate account budget even behind a relay.
   app.addHook('preValidation', async (request, reply) => {
     const path = request.routeOptions.url || '';
-    if (request.method !== 'POST' || !/^\/v1\/(auth\/|dev\/(login|signup))/.test(path)) return;
+    if (request.method !== 'POST' || !/^\/v1\/(auth\/|dev\/(login|signup|request-reset|reset-password|verify-email|resend-verification))/.test(path)) return;
     reply.header('Cache-Control','no-store');
     const body = (request.body ?? {}) as Record<string,unknown>;
     const subject = String(body.email || body.phone || '').trim().toLowerCase().slice(0,320);
@@ -152,7 +153,7 @@ export async function buildApp(options: BuildAppOptions) {
   const auth = createAuthMiddleware(db, config);
   const realtimeHub = new RealtimeHub();
 
-  registerHealthRoutes(app, db);
+  registerHealthRoutes(app, db, auth.requireAdminSecret);
   registerExamRoutes(app, db, auth.requireUserJwt);
   registerProjectRoutes(app, db, auth.requireAdminSecret);
   registerDeveloperRoutes(app, db, config);
@@ -200,7 +201,7 @@ async function getVercelApp() {
     vercelAppPromise = buildApp({ config: loadConfig(), logger: false }).then(async (built) => {
       await built.app.ready();
       return built;
-    });
+    }).catch(error=>{vercelAppPromise=null;throw error;});
   }
   return vercelAppPromise;
 }

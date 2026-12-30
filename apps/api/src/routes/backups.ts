@@ -1,3 +1,4 @@
+import {archiveStore,writeArchive} from '../utils/archive.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import type { DbClient, DbConnection } from '../db/client.js';
@@ -94,6 +95,20 @@ export async function saveProjectBackupSnapshot(
     [id, projectId, label, source, sizeBytes, jsonStr]
   );
 
+  // Independent credentials and bucket. Keep the local snapshot even if the archive is unavailable.
+  let archiveState='disabled';
+  let store:ReturnType<typeof archiveStore>=null;
+  try {
+    store=archiveStore();
+    if (store) {
+      const bytes=await writeArchive(store,'stackwire/'+projectId+'/'+id+'.json.gz',jsonStr);
+      await db.query("UPDATE _msb_backups SET archive_state='verified',archive_bytes=$2 WHERE id=$1",[id,bytes]);
+      archiveState='verified';
+    }
+  } catch {
+    archiveState='failed';
+    await db.query("UPDATE _msb_backups SET archive_state='failed' WHERE id=$1",[id]);
+  } finally { store?.client.destroy(); }
   // Keep latest 7 snapshots per project to protect database storage
   await db.query(
     `DELETE FROM _msb_backups
@@ -104,7 +119,7 @@ export async function saveProjectBackupSnapshot(
     [projectId]
   );
 
-  return { ...inserted.rows[0], integrity: snapshot.integrity };
+  return { ...inserted.rows[0], archiveState, integrity: snapshot.integrity };
 }
 
 export async function restoreSnapshotIntoProject(
@@ -243,13 +258,18 @@ export function registerBackupRoutes(
     }
 
     const projectsRes = await db.query<{ id: string }>(`SELECT id FROM _msb_projects`);
-    let count = 0;
+    let count = 0, failures=0, archived=0;
     const stamp = new Date().toISOString().slice(0, 10);
     for (const p of projectsRes.rows) {
-      const saved = await saveProjectBackupSnapshot(db, p.id, `Daily auto-backup (${stamp})`, 'scheduled');
-      if (saved) count++;
+      try {
+        const saved=await saveProjectBackupSnapshot(db,p.id,`Daily auto-backup (${stamp})`,'scheduled');
+        if (!saved) { failures++; continue; }
+        count++;
+        if (saved.archiveState==='verified') archived++;
+        if (saved.archiveState==='failed') failures++;
+      } catch { failures++; }
     }
-    return reply.send({ ok: true, backedUpProjects: count, date: stamp });
+    return reply.code(failures?503:200).send({ok:!failures,backedUpProjects:count,archived,failures,date:stamp});
   });
 }
 

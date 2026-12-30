@@ -149,6 +149,13 @@ CREATE TABLE IF NOT EXISTS _msb_logs (
 CREATE INDEX IF NOT EXISTS idx_msb_logs_project_created
   ON _msb_logs (project_id, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS _msb_login_states (
+  digest TEXT PRIMARY KEY,
+  project_id UUID NOT NULL REFERENCES _msb_projects(id) ON DELETE CASCADE,
+  destination TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL DEFAULT NOW()+interval '5 minutes'
+);
+CREATE INDEX IF NOT EXISTS idx_login_state_expiry ON _msb_login_states(expires_at);
 CREATE TABLE IF NOT EXISTS _msb_auth_tokens (
   id UUID PRIMARY KEY,
   project_id UUID NOT NULL REFERENCES _msb_projects(id) ON DELETE CASCADE,
@@ -189,6 +196,16 @@ CREATE TABLE IF NOT EXISTS _msb_developers (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE _msb_developers ADD COLUMN IF NOT EXISTS session_epoch TEXT NOT NULL DEFAULT '';
+ALTER TABLE _msb_developers ADD COLUMN IF NOT EXISTS verify_until TIMESTAMPTZ;
+CREATE TABLE IF NOT EXISTS _msb_dev_states (
+  digest TEXT PRIMARY KEY, destination TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL DEFAULT NOW()+interval '5 minutes'
+);
+CREATE TABLE IF NOT EXISTS _msb_payment_receipts (
+  event_id TEXT PRIMARY KEY, processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE TABLE IF NOT EXISTS _msb_storage_blobs (
   id UUID PRIMARY KEY,
   project_id UUID NOT NULL REFERENCES _msb_projects(id) ON DELETE CASCADE,
@@ -208,6 +225,9 @@ CREATE TABLE IF NOT EXISTS _msb_backups (
   snapshot JSONB NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE _msb_backups ADD COLUMN IF NOT EXISTS archive_state TEXT NOT NULL DEFAULT 'disabled';
+ALTER TABLE _msb_backups ADD COLUMN IF NOT EXISTS archive_bytes BIGINT;
+
 
 CREATE TABLE IF NOT EXISTS _msb_analytics_events (
   id UUID PRIMARY KEY,

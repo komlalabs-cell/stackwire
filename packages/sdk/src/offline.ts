@@ -135,6 +135,14 @@ export class OfflineManager {
   private listeners = new Set<(status: OfflineStatus) => void>();
   private adapter: OfflineStorageAdapter;
   private namespace = 'default';
+  private epoch = 0;
+  private writes = Promise.resolve();
+  private persist() {
+    const ns = this.namespace, adapter = this.adapter, snapshot = [...this.queue];
+    const saved = this.writes.then(() => adapter.saveQueue(ns, snapshot));
+    this.writes = saved.catch(() => {});
+    return saved;
+  }
   private maxQueueSize = 500;
   private boundOnline?: () => void;
   private boundOffline?: () => void;
@@ -154,7 +162,14 @@ export class OfflineManager {
   }
 
   setNamespace(namespace: string) {
-    this.namespace = namespace.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'default';
+    const next = namespace.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'default';
+    if (next === this.namespace) return;
+    this.epoch++;
+    this.namespace = next;
+    this.queue = [];
+    this.enabled = false;
+    this.lastSyncedAt = null;
+    this.emit();
   }
 
   setOnlineState(isOnline: boolean) {
@@ -175,8 +190,12 @@ export class OfflineManager {
     if (opts?.namespace) this.setNamespace(opts.namespace);
     if (opts?.maxQueueSize) this.maxQueueSize = opts.maxQueueSize;
 
+    const epoch = this.epoch;
+    await this.writes;
+    const loaded = await this.adapter.loadQueue(this.namespace);
+    if (epoch !== this.epoch) return this.getStatus();
+    this.queue = loaded;
     this.enabled = true;
-    this.queue = await this.adapter.loadQueue(this.namespace);
 
     if (typeof window !== 'undefined' && !this.boundOnline) {
       this.boundOnline = () => {
@@ -256,7 +275,7 @@ export class OfflineManager {
       status: 'pending',
     };
     this.queue.push(entry);
-    await this.adapter.saveQueue(this.namespace, this.queue);
+    await this.persist();
     this.emit();
     return entry;
   }
@@ -278,9 +297,13 @@ export class OfflineManager {
     this.syncing = true;
     this.emit();
 
+    const epoch = this.epoch;
+    try {
     let synced = 0;
     const nextQueue: OfflineOperation[] = [];
-    for (const op of this.queue) {
+    const batch = [...this.queue];
+    for (const op of batch) {
+      if (epoch !== this.epoch) break;
       if (op.status === 'conflict') {
         nextQueue.push(op);
         continue;
@@ -315,16 +338,17 @@ export class OfflineManager {
       }
     }
 
-    this.queue = nextQueue;
-    await this.adapter.saveQueue(this.namespace, this.queue);
-    if (synced > 0) this.lastSyncedAt = new Date().toISOString();
-    this.syncing = false;
-    this.emit();
+    if (epoch !== this.epoch) return {synced,conflicts:0,remaining:0};
+    this.queue = nextQueue.concat(this.queue.slice(batch.length));
+    await this.persist();
+    if (epoch === this.epoch && synced > 0) this.lastSyncedAt = new Date().toISOString();
+
     return {
       synced,
       conflicts: this.getConflicts().length,
       remaining: this.getPendingOperations().length,
     };
+    } finally { this.syncing = false; this.emit(); }
   }
 
   async retry(): Promise<{ synced: number; conflicts: number; remaining: number }> {
@@ -332,6 +356,7 @@ export class OfflineManager {
   }
 
   async resolveConflict(opId: string, resolution: 'keep_server' | 'force_local'): Promise<boolean> {
+    if (this.syncing) return false;
     const idx = this.queue.findIndex((o) => o.id === opId && o.status === 'conflict');
     if (idx < 0) return false;
     if (resolution === 'keep_server') {
@@ -346,7 +371,7 @@ export class OfflineManager {
         lastError: undefined,
       };
     }
-    await this.adapter.saveQueue(this.namespace, this.queue);
+    await this.persist();
     this.emit();
     if (resolution === 'force_local' && this.online) {
       await this.sync();
@@ -355,8 +380,13 @@ export class OfflineManager {
   }
 
   async clearAccountData(): Promise<void> {
+    this.epoch++;
     this.queue = [];
-    await this.adapter.clearNamespace(this.namespace);
+    const adapter = this.adapter, ns = this.namespace;
+    const clear = this.writes.then(() => adapter.clearNamespace(ns));
+    this.writes = clear.catch(() => {});
+    await clear;
     this.emit();
   }
 }
+

@@ -283,6 +283,10 @@ CREATE TABLE IF NOT EXISTS _msb_otp_challenges (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE _msb_otp_challenges ADD COLUMN IF NOT EXISTS transport TEXT;
+ALTER TABLE _msb_otp_challenges ADD COLUMN IF NOT EXISTS provider_ref TEXT;
+CREATE INDEX IF NOT EXISTS idx_msb_otp_daily ON _msb_otp_challenges(project_id,created_at DESC);
+
 CREATE INDEX IF NOT EXISTS idx_msb_otp_lookup
   ON _msb_otp_challenges (project_id, recipient, purpose, created_at DESC);
 
@@ -547,3 +551,4 @@ export async function runMigrations(db: DbClient): Promise<void> {
     );
   }
 }
+

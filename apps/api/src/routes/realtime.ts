@@ -204,7 +204,10 @@ export function registerRealtimeRoutes(
       }
       const senderId = request.authUser?.id ?? 'anonymous';
 
-      const res = await db.query<{
+      const res = await db.transaction(async tx => {
+        // Serialize sequence allocation in each channel, so a poll cannot skip a late commit.
+        await tx.query('SELECT pg_advisory_xact_lock(hashtext($1))',[projectId+':'+channel]);
+      return tx.query<{
         id: string;
         seq: string | number;
         channel: string;
@@ -218,6 +221,7 @@ export function registerRealtimeRoutes(
          RETURNING id, seq, channel, event, sender_id, payload, created_at`,
         [id, projectId, channel, event, senderId, JSON.stringify(payload)]
       );
+      });
       const msg = res.rows[0];
 
       hub.broadcast(projectId, channel, {
@@ -425,3 +429,4 @@ export function registerRealtimeRoutes(
     }
   );
 }
+

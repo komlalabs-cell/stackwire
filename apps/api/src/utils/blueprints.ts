@@ -37,7 +37,37 @@ const PG_TYPE_MAP: Record<BlueprintColumn['type'], string> = {
   uuid: 'UUID',
 };
 
+function privateTable(name:string, fields:Record<string,BlueprintColumn['type']>, required:string[]=[]):BlueprintTable {
+  return {
+    name, columns:Object.entries(fields).map(([name,type])=>({name,type,nullable:!required.includes(name)})),
+    policy:{selectRule:'service_only',insertRule:'service_only',updateRule:'service_only',deleteRule:'service_only',ownerColumn:'user_id'}
+  };
+}
+
 export const BLUEPRINTS: BlueprintDef[] = [
+  {
+    slug: 'cbt', name:'Timed CBT answer sheets',
+    description:'Preassign a user, answer key, revision 0 and time window. Resume and submit via /v1/cbt/attempts/:id.',
+    tables:[privateTable('sw_exam_attempts',{
+      exam_id:'uuid',user_id:'uuid',opens_at:'timestamp',deadline:'timestamp',answer_key:'jsonb',
+      revision:'integer',answers:'jsonb',submitted_at:'timestamp',receipt:'uuid',score:'integer'
+    },['exam_id','user_id','opens_at','deadline','answer_key','revision'])]
+  },
+  {
+    slug:'dating', name:'Private matches and safety',
+    description:'Service-managed consent, blocks and abuse reports. Enforce mutual consent in your trusted application.',
+    tables:[
+      privateTable('match_decisions',{user_id:'uuid',peer_id:'uuid',decision:'text'},['user_id','peer_id','decision']),
+      privateTable('member_blocks',{user_id:'uuid',peer_id:'uuid'},['user_id','peer_id']),
+      privateTable('safety_reports',{user_id:'uuid',peer_id:'uuid',reason:'text',status:'text'})
+    ]
+  },
+  {
+    slug:'classifieds', name:'Classifieds moderation',
+    description:'Private moderation queue and seller contacts. Only publish reviewed fields from the server.',
+    tables:[privateTable('listing_reviews',{user_id:'uuid',title:'text',description:'text',price:'numeric',state:'text'}),
+      privateTable('seller_contacts',{user_id:'uuid',contact:'text',verified:'boolean'})]
+  },
   {
     slug: 'lms',
     name: 'Coaching LMS & CBT Exams',
@@ -84,7 +114,7 @@ export const BLUEPRINTS: BlueprintDef[] = [
           { name: 'questions', type: 'jsonb' },
           { name: 'is_active', type: 'boolean' },
         ],
-        policy: { selectRule: 'authenticated', insertRule: 'service_only', updateRule: 'service_only', deleteRule: 'service_only', ownerColumn: 'user_id' },
+        policy: { selectRule: 'service_only', insertRule: 'service_only', updateRule: 'service_only', deleteRule: 'service_only', ownerColumn: 'user_id' },
       },
       {
         name: 'cbt_submissions',
@@ -95,7 +125,7 @@ export const BLUEPRINTS: BlueprintDef[] = [
           { name: 'score', type: 'numeric' },
           { name: 'submitted_at', type: 'timestamp' },
         ],
-        policy: { selectRule: 'owner', insertRule: 'owner', updateRule: 'service_only', deleteRule: 'service_only', ownerColumn: 'user_id' },
+        policy: { selectRule: 'owner', insertRule: 'service_only', updateRule: 'service_only', deleteRule: 'service_only', ownerColumn: 'user_id' },
       },
     ],
   },
@@ -104,6 +134,7 @@ export const BLUEPRINTS: BlueprintDef[] = [
     name: 'Business & School ERP',
     description: 'Students/clients, staff, invoices, attendance logs, and inventory tracking.',
     tables: [
+      privateTable('erp_expenses',{user_id:'uuid',category:'text',amount:'numeric',currency:'text',receipt_path:'text',status:'text'}),
       {
         name: 'erp_students',
         columns: [
@@ -162,6 +193,7 @@ export const BLUEPRINTS: BlueprintDef[] = [
     name: 'E-Commerce & Classifieds',
     description: 'Catalog items, customer orders, buyers, and reviews ready for storefront apps.',
     tables: [
+      privateTable('payment_events',{order_id:'uuid',provider_event:'text',amount:'numeric',status:'text'}),
       {
         name: 'catalog_items',
         columns: [
@@ -172,7 +204,7 @@ export const BLUEPRINTS: BlueprintDef[] = [
           { name: 'image_url', type: 'text' },
           { name: 'is_active', type: 'boolean' },
         ],
-        policy: { selectRule: 'public', insertRule: 'authenticated', updateRule: 'owner', deleteRule: 'owner', ownerColumn: 'user_id' },
+        policy: { selectRule: 'public', insertRule: 'service_only', updateRule: 'service_only', deleteRule: 'service_only', ownerColumn: 'user_id' },
       },
       {
         name: 'store_orders',
@@ -183,7 +215,7 @@ export const BLUEPRINTS: BlueprintDef[] = [
           { name: 'status', type: 'text' },
           { name: 'payment_ref', type: 'text' },
         ],
-        policy: { selectRule: 'owner', insertRule: 'authenticated', updateRule: 'service_only', deleteRule: 'service_only', ownerColumn: 'user_id' },
+        policy: { selectRule: 'owner', insertRule: 'service_only', updateRule: 'service_only', deleteRule: 'service_only', ownerColumn: 'user_id' },
       },
       {
         name: 'item_reviews',
@@ -560,6 +592,7 @@ export async function applyBlueprintToProject(db: DbClient, projectId: string, s
   const bp = BLUEPRINTS.find((b) => b.slug === slug);
   if (!bp) return null;
 
+  return db.transaction(async db => {
   const schemaIdent = quoteIdent(projectSchemaName(projectId), 'schema');
   await db.exec(`CREATE SCHEMA IF NOT EXISTS ${schemaIdent}`);
 
@@ -605,4 +638,6 @@ export async function applyBlueprintToProject(db: DbClient, projectId: string, s
   }
 
   return { blueprint: bp.slug, name: bp.name, tables: createdTables };
+  });
 }
+

@@ -1,6 +1,6 @@
 {
   "name": "@stackwire/js",
-  "version": "0.9.5",
+  "version": "1.0.0",
   "description": "Official Stackwire Cloud SDK — PostgreSQL REST, Auth/OTP/MFA, Storage, Distributed Realtime (WS/SSE), Offline-First Sync, and Supabase Compatibility Mode.",
   "license": "MIT",
   "type": "module",
@@ -40,3 +40,4 @@
     "typescript": "^5.8.2"
   }
 }
+

@@ -1,9 +1,24 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
-import type { DbClient } from '../db/client.js';
+import type { DbClient, DbConnection } from '../db/client.js';
 import { projectSchemaName, quoteIdent } from '../utils/identifiers.js';
 
+// JSONB may reorder object keys. Hash the JSON representation read back by clients.
+function checksum(value: unknown) {
+  const serialized = JSON.stringify(value, (_, entry) =>
+    entry && typeof entry === 'object' && !Array.isArray(entry)
+      ? Object.fromEntries(Object.keys(entry).sort().map(k => [k,entry[k]])) : entry);
+  return createHash('sha256').update(serialized).digest('hex');
+}
+
 export async function exportProjectSnapshot(db: DbClient, projectId: string) {
+  return db.transaction(async tx => {
+    await tx.exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+    return readSnapshot(tx,projectId);
+  });
+}
+
+async function readSnapshot(db: DbConnection, projectId: string) {
   const projRes = await db.query(
     `SELECT id, name, slug, plan_tier, never_pauses, single_device_auth, created_at
      FROM _msb_projects WHERE id = $1 LIMIT 1`,
@@ -50,7 +65,7 @@ export async function exportProjectSnapshot(db: DbClient, projectId: string) {
     data,
   };
   const sha256 = createHash('sha256').update(JSON.stringify(payload.data)).digest('hex');
-  return { ...payload, integrity: { sha256, tableCount: tablesRes.rows.length } };
+  return { ...payload, integrity: { sha256, canonicalSha256: checksum(payload), tableCount: tablesRes.rows.length } };
 }
 
 export async function saveProjectBackupSnapshot(
@@ -97,6 +112,19 @@ export async function restoreSnapshotIntoProject(
   snapshot: any,
   targetProjectId: string
 ): Promise<{ restoredTables: number; restoredRows: number; restoredPolicies: number }> {
+  const {integrity,...payload} = snapshot;
+  if (!integrity?.canonicalSha256 || checksum(payload) !== integrity.canonicalSha256) {
+    throw Object.assign(new Error('Snapshot checksum missing or invalid. Export legacy snapshots for manual recovery.'), {statusCode:409});
+  }
+  return db.transaction(tx => restoreTables(tx,snapshot,targetProjectId));
+}
+
+const types: Record<string,string> = {
+  text:'TEXT', integer:'INTEGER', bigint:'BIGINT', numeric:'NUMERIC', boolean:'BOOLEAN',
+  timestamp:'TIMESTAMPTZ', timestamptz:'TIMESTAMPTZ', jsonb:'JSONB', uuid:'UUID'
+};
+
+async function restoreTables(db: DbConnection,snapshot:any,targetProjectId:string) {
   const schemaIdent = quoteIdent(projectSchemaName(targetProjectId), 'schema');
   await db.exec(`CREATE SCHEMA IF NOT EXISTS ${schemaIdent}`);
 
@@ -110,10 +138,13 @@ export async function restoreSnapshotIntoProject(
     const cols: Array<{ name: string; type: string; nullable?: boolean; unique?: boolean }> =
       Array.isArray(t.schema_def) ? t.schema_def : [];
     const colDefs = [
-      'id UUID PRIMARY KEY',
+      'id UUID PRIMARY KEY DEFAULT gen_random_uuid()',
       ...cols
         .filter((c) => c.name !== 'id' && c.name !== 'created_at' && c.name !== 'updated_at')
-        .map((c) => `${quoteIdent(c.name, 'column')} ${c.type || 'TEXT'}${c.nullable === false ? ' NOT NULL' : ''}`),
+        .map((c) => {
+          if (!Object.hasOwn(types,c.type)) throw new Error('Unsupported column type');
+          return `${quoteIdent(c.name,'column')} ${types[c.type]}${c.nullable === false ? ' NOT NULL' : ''}${c.unique ? ' UNIQUE' : ''}`;
+        }),
       'created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()',
       'updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()',
     ];
@@ -121,7 +152,7 @@ export async function restoreSnapshotIntoProject(
     await db.query(
       `INSERT INTO _msb_tables (id, project_id, name, schema_def)
        VALUES ($1, $2, $3, $4::jsonb)
-       ON CONFLICT (project_id, name) DO UPDATE SET schema_def = EXCLUDED.schema_def`,
+       ON CONFLICT (project_id, name) DO NOTHING`,
       [randomUUID(), targetProjectId, t.name, JSON.stringify(cols)]
     );
     restoredTables++;
@@ -132,27 +163,25 @@ export async function restoreSnapshotIntoProject(
       if (keys.length === 0) continue;
       const colList = keys.map((k) => quoteIdent(k, 'column')).join(', ');
       const placeholders = keys.map((_, i) => `$${i + 1}`).join(', ');
-      const values = keys.map((k) => row[k]);
-      await db.query(
+      const values = keys.map(k => row[k] !== null && cols.some(c=>c.name===k && c.type==='jsonb')
+        ? JSON.stringify(row[k]) : row[k]);
+      const inserted = await db.query(
         `INSERT INTO ${schemaIdent}.${tableIdent} (${colList}) VALUES (${placeholders}) ON CONFLICT (id) DO NOTHING`,
         values
       );
-      restoredRows++;
+      restoredRows += inserted.rowCount;
     }
   }
 
   const policies = Array.isArray(snapshot.policies) ? snapshot.policies : [];
   for (const p of policies) {
-    await db.query(
+    const applied = await db.query(
       `INSERT INTO _msb_policies (id, project_id, table_name, select_rule, insert_rule, update_rule, delete_rule, owner_column)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-       ON CONFLICT (project_id, table_name) DO UPDATE SET
-         select_rule = EXCLUDED.select_rule, insert_rule = EXCLUDED.insert_rule,
-         update_rule = EXCLUDED.update_rule, delete_rule = EXCLUDED.delete_rule,
-         owner_column = EXCLUDED.owner_column`,
+       ON CONFLICT (project_id, table_name) DO NOTHING`,
       [randomUUID(), targetProjectId, p.table_name, p.select_rule, p.insert_rule, p.update_rule, p.delete_rule, p.owner_column]
     );
-    restoredPolicies++;
+    restoredPolicies += applied.rowCount;
   }
 
   return { restoredTables, restoredRows, restoredPolicies };
@@ -223,3 +252,4 @@ export function registerBackupRoutes(
     return reply.send({ ok: true, backedUpProjects: count, date: stamp });
   });
 }
+

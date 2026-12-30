@@ -1,3 +1,4 @@
+import { registerExamRoutes } from './routes/exams.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { getCanonicalWebUrl } from './utils/release.js';
@@ -152,6 +153,7 @@ export async function buildApp(options: BuildAppOptions) {
   const realtimeHub = new RealtimeHub();
 
   registerHealthRoutes(app, db);
+  registerExamRoutes(app, db, auth.requireUserJwt);
   registerProjectRoutes(app, db, auth.requireAdminSecret);
   registerDeveloperRoutes(app, db, config);
   registerBillingRoutes(app, db, config);

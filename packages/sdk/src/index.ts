@@ -576,7 +576,7 @@ export class StackwireClient {
         if (this.compatibility === 'supabase') return { data: null, error: { message: json.error ?? 'Signup failed', status: res.status, code: json.code } };
         throw new Error(json.error ?? 'Signup failed');
       }
-      this.setSession(json, 'SIGNED_IN');
+      if (json.accessToken) this.setSession(json, 'SIGNED_IN');
       return { ...json, data: json, error: null };
     },
 
@@ -606,7 +606,7 @@ export class StackwireClient {
         if (this.compatibility === 'supabase') return { data: null, error: { message: json.error ?? 'MFA verification failed', status: res.status } };
         throw new Error(json.error ?? 'MFA verification failed');
       }
-      this.setSession(json, 'SIGNED_IN');
+      if (json.accessToken) this.setSession(json, 'SIGNED_IN');
       return { ...json, data: json, error: null };
     },
 
@@ -621,7 +621,7 @@ export class StackwireClient {
         if (this.compatibility === 'supabase') return { data: null, error: { message: json.error ?? 'Anonymous sign-in failed', status: res.status, code: json.code } };
         throw new Error(json.error ?? 'Anonymous sign-in failed');
       }
-      this.setSession(json, 'SIGNED_IN');
+      if (json.accessToken) this.setSession(json, 'SIGNED_IN');
       return { ...json, data: json, error: null };
     },
 
@@ -659,7 +659,7 @@ export class StackwireClient {
         if (this.compatibility === 'supabase') return { data: null, error: { message: json.error ?? 'OTP verification failed', status: res.status, code: json.code } };
         throw new Error(json.error ?? 'OTP verification failed');
       }
-      this.setSession(json, 'SIGNED_IN');
+      if (json.accessToken) this.setSession(json, 'SIGNED_IN');
       return { ...json, data: json, error: null };
     },
 
@@ -788,7 +788,7 @@ export class StackwireClient {
       });
       const json = (await res.json()) as any;
       if (!res.ok) throw new Error(json.error ?? 'Google sign-in failed');
-      this.setSession(json, 'SIGNED_IN');
+      if (json.accessToken) this.setSession(json, 'SIGNED_IN');
       return json;
     },
 
@@ -865,16 +865,18 @@ export class StackwireClient {
     subscribe: (
       channel: string,
       onMessage: (msg: any) => void,
-      opts?: { onTransportChange?: (transport: 'sse' | 'polling' | 'reconnecting' | 'offline') => void; pollIntervalMs?: number }
+      opts?: { onTransportChange?: (transport: 'sse' | 'polling' | 'reconnecting' | 'offline') => void; pollIntervalMs?: number; after?: number }
     ) => {
       let closed = false;
-      let cursor = 0;
+      let cursor = opts?.after ?? 0;
+      let polling = false;
       const seenIds = new Set<string>();
       let es: EventSource | null = null;
       let pollTimer: ReturnType<typeof setInterval> | null = null;
 
       const deliver = (msg: any) => {
-        if (!msg || closed) return;
+        if (!msg || closed || (typeof msg.seq === 'number' && msg.seq <= cursor)) return;
+        if (seenIds.size >= 1024) seenIds.delete(seenIds.values().next().value!);
         if (msg.id && seenIds.has(msg.id)) return;
         if (msg.id) seenIds.add(msg.id);
         if (typeof msg.seq === 'number' && msg.seq > cursor) cursor = msg.seq;
@@ -885,20 +887,24 @@ export class StackwireClient {
         if (pollTimer || closed) return;
         opts?.onTransportChange?.('polling');
         const poll = async () => {
-          if (closed) return;
+          if (closed || polling) return;
+          polling = true;
           try {
             const res = (await this.realtime.fetchMessages(channel, 50, cursor)) as { messages?: any[]; nextCursor?: number };
-            for (const m of res.messages ?? []) deliver(m);
+            if (closed) return;
+            if (!Array.isArray(res.messages)) throw new Error('Message history unavailable');
+            opts?.onTransportChange?.('polling');
+            for (const m of res.messages) deliver(m);
             if (typeof res.nextCursor === 'number' && res.nextCursor > cursor) cursor = res.nextCursor;
           } catch {
-            opts?.onTransportChange?.('reconnecting');
-          }
+            if (!closed) opts?.onTransportChange?.('reconnecting');
+          } finally { polling = false; }
         };
         void poll();
         pollTimer = setInterval(poll, opts?.pollIntervalMs ?? 2000);
       };
 
-      if (typeof EventSource !== 'undefined') {
+      if (!this.accessToken && this.apiKey.startsWith('msb_anon') && typeof EventSource !== 'undefined') {
         const connectSse = () => {
           if (closed) return;
           const url = `${this.cleanUrl}/v1/realtime/stream?apiKey=${encodeURIComponent(this.apiKey)}&channel=${encodeURIComponent(channel)}&after=${cursor}`;
@@ -1050,3 +1056,4 @@ export function createClient(url: string, apiKey: string, options?: ClientOption
 }
 
 export { StackwireClient as MySuperBaseClient, StackwireClient as SupabaseClient };
+

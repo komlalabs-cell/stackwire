@@ -53,7 +53,7 @@ interface AuthSettingsData {
   otpMaxAttempts: number;
   otpDailyLimit: number;
   emailProvider: 'resend' | 'sendgrid' | 'mailgun' | 'ses' | 'smtp';
-  smsProvider: 'twilio' | 'msg91' | 'sns';
+  smsProvider: 'twilio' | 'msg91' | 'whatsapp' | 'sns';
   dltSenderId: string;
   dltTemplateId: string;
   emailTemplateSubject: string;
@@ -134,7 +134,7 @@ const SUB_TABS: Array<{ id: AuthSubTab; label: string }> = [
 const PROVIDER_LIST: Array<{ key: string; label: string; note: string }> = [
   { key: 'email', label: 'Email & Password', note: 'Scrypt-hashed passwords with JWT sessions' },
   { key: 'email_otp', label: 'Email OTP / Magic Code', note: 'Single-use HMAC-hashed verification codes' },
-  { key: 'sms_otp', label: 'Phone SMS OTP', note: 'Requires Twilio or MSG91 credentials (India DLT supported)' },
+  { key: 'sms_otp', label: 'Phone OTP', note: 'SMS via MSG91 or Twilio, or approved Twilio WhatsApp OTP' },
   { key: 'google', label: 'Google OAuth', note: 'Configure GOOGLE_CLIENT_ID & GOOGLE_CLIENT_SECRET on API' },
   { key: 'github', label: 'GitHub OAuth', note: 'Provider toggle stored; OAuth callback wiring pending' },
   { key: 'apple', label: 'Apple Sign In', note: 'Provider toggle stored; OAuth callback wiring pending' },
@@ -793,7 +793,7 @@ export default function AuthConsole({
                   ) : (
                     <ShieldAlert className="h-3 w-3" />
                   )}
-                  SMS: {settings.providerHealth?.smsConfigured ? 'Configured' : 'Provider configuration required'}
+                  Phone OTP: {settings.providerHealth?.smsConfigured ? 'Configured' : 'Provider configuration required'}
                 </span>
               </div>
             </div>
@@ -823,7 +823,7 @@ export default function AuthConsole({
               </select>
             </label>
             <label className="space-y-1">
-              <span className={`text-[11px] ${t.muted}`}>SMS Provider</span>
+              <span className={`text-[11px] ${t.muted}`}>Phone OTP provider</span>
               <select
                 value={settings.smsProvider}
                 onChange={(e) => setSettings((s) => ({ ...s, smsProvider: e.target.value as any }))}
@@ -831,8 +831,13 @@ export default function AuthConsole({
               >
                 <option value="twilio">Twilio</option>
                 <option value="msg91">MSG91 (India DLT)</option>
-                <option value="sns">Amazon SNS</option>
+                <option value="whatsapp">WhatsApp via Twilio</option>
+                <option value="sns" disabled>Amazon SNS (unavailable)</option>
               </select>
+              <small className="block">Use +country code and number. Enable Phone OTP and allow this project in PHONE_OTP_PROJECT_IDS on the API server.
+                {settings.smsProvider === 'whatsapp' && ' Requires an approved WhatsApp authentication template, sender and recipient consent. SMS body is ignored.'}
+                {settings.smsProvider === 'msg91' && ' Match the MSG91 flow variable to MSG91_OTP_VARIABLE (default OTP).'}
+              </small>
             </label>
             <label className="space-y-1">
               <span className={`text-[11px] ${t.muted}`}>OTP Length (4–8)</span>
@@ -888,6 +893,7 @@ export default function AuthConsole({
                 onChange={(e) => setSettings((s) => ({ ...s, otpDailyLimit: Number(e.target.value) }))}
                 className={`w-full rounded-lg border px-3 py-2 text-xs ${t.input}`}
               />
+              <small className="block">Includes failed attempts and retries over 24 hours. For 1,000 students with one resend each, budget at least 2,000. Shared networks also need a rate-limit plan.</small>
             </label>
           </div>
         </div>

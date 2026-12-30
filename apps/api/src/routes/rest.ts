@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 import { coalesce } from '../utils/coalesce.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { DbClient } from '../db/client.js';
@@ -416,33 +417,34 @@ export function registerRestRoutes(
       }
 
       const idempotencyKey = String(request.headers['x-idempotency-key'] ?? '').trim().slice(0, 128);
-      if (idempotencyKey) {
-        const existingOp = await db.query<{ status_code: number; response_body: any }>(
-          `SELECT status_code, response_body FROM _msb_idempotency_keys WHERE project_id = $1 AND idempotency_key = $2 LIMIT 1`,
-          [projectId, idempotencyKey]
-        );
-        if (existingOp.rows[0]) {
-          return reply.code(existingOp.rows[0].status_code).send({
-            ...existingOp.rows[0].response_body,
-            idempotentReplay: true,
-          });
-        }
-      }
-
       const schemaIdent = quoteIdent(projectSchemaName(projectId), 'schema');
       const sql = `INSERT INTO ${schemaIdent}.${tableIdent} (${colIdents.join(', ')}) VALUES ${valueTuples.join(', ')}${conflictSql} RETURNING *`;
 
       try {
-        const res = await db.query(sql, params);
-        const responsePayload = { data: readableRows(res.rows, policy, request) };
-        if (idempotencyKey) {
-          await db.query(
-            `INSERT INTO _msb_idempotency_keys (project_id, idempotency_key, method, path, status_code, response_body)
-             VALUES ($1, $2, 'POST', $3, 201, $4::jsonb)
-             ON CONFLICT (project_id, idempotency_key) DO NOTHING`,
-            [projectId, idempotencyKey, `/v1/rest/${table}`, JSON.stringify(responsePayload)]
-          ).catch(() => {});
-        }
+        // Reserve the receipt and commit the write together. Concurrent retries wait on the unique key.
+        const res = idempotencyKey ? await db.transaction(async tx => {
+          const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+          const scope = digest([table, request.keyRole, request.authUser?.id, idempotencyKey]);
+          const fingerprint = digest([request.query, request.body]);
+          const key = [projectId,scope];
+          const reservation = await tx.query(
+            `INSERT INTO _msb_idempotency_keys (project_id,idempotency_key,method,path,status_code,response_body)
+             VALUES ($1,$2,'POST',$3,201,'{}') ON CONFLICT DO NOTHING RETURNING project_id`,
+            [...key,fingerprint]);
+          if (!reservation.rowCount) {
+            const prior = (await tx.query<{path:string;response_body:{data:Record<string,unknown>[]}}>(
+              'SELECT path,response_body FROM _msb_idempotency_keys WHERE project_id=$1 AND idempotency_key=$2', key)).rows[0];
+            if (!prior || prior.path !== fingerprint) return null;
+            return {replay:true,rows:prior.response_body.data};
+          }
+          const result = await tx.query(sql, params);
+          await tx.query('UPDATE _msb_idempotency_keys SET response_body=$3::jsonb WHERE project_id=$1 AND idempotency_key=$2',
+            [...key,JSON.stringify({data:readableRows(result.rows,policy,request)})]);
+          return {replay:false,rows:result.rows};
+        }) : {replay:false,rows:(await db.query(sql,params)).rows};
+        if (!res) return reply.code(409).send({error:'Idempotency key used with different data'});
+        const responsePayload = {data:readableRows(res.rows,policy,request)};
+        if (res.replay) return reply.code(201).send({...responsePayload,idempotentReplay:true});
         hub?.broadcast(projectId, `table:${table}`, {
           type: 'db_change',
           table,

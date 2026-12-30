@@ -87,6 +87,15 @@ export function buildOpenApiDocument(baseUrl: string) {
       },
     },
     paths: {
+      '/v1/cbt/attempts/{id}': {
+        parameters:[{name:'id',in:'path',required:true,schema:{type:'string',format:'uuid'}}],
+        get:{summary:'Resume assigned attempt',security:[{ApiKeyAuth:[],BearerAuth:[]}],
+          responses:{'200':{description:'Saved answers, revision, deadline and receipt'}}},
+        put:{summary:'Save or permanently submit the full sheet',security:[{ApiKeyAuth:[],BearerAuth:[]}],
+          requestBody:{required:true,content:{'application/json':{schema:{type:'object',required:['revision','answers'],
+            properties:{revision:{type:'integer',minimum:0},submit:{type:'boolean'},answers:{type:'array',minItems:1,maxItems:500,items:{type:'integer',minimum:0,maximum:25,nullable:true}}}}}}},
+          responses:{'200':{description:'Saved revision or final receipt'},'409':{description:'Stale, closed or submitted'}}}
+      },
       '/health': {
         get: {
           tags: ['System'],
@@ -145,13 +154,14 @@ export function buildOpenApiDocument(baseUrl: string) {
       '/v1/auth/otp/request': {
         post: {
           tags: ['Auth OTP'],
-          summary: 'Request an Email or SMS OTP verification challenge (enforces email_otp/sms_otp toggles)',
+          summary: 'Request an Email, SMS or WhatsApp OTP verification challenge (enforces email_otp/sms_otp toggles)',
           security: [{ ApiKeyAuth: [] }],
           requestBody: { required: true, content: { 'application/json': { schema: { $ref: '#/components/schemas/OtpRequest' } } } },
           responses: {
             '200': { description: 'OTP challenge issued' },
             '403': { description: 'Provider disabled' },
             '429': { description: 'Resend cooldown or daily limit reached' },
+            '502': {description: 'Provider rejected or timed out'},
             '503': { description: 'Provider configuration required' },
           },
         },
@@ -159,7 +169,7 @@ export function buildOpenApiDocument(baseUrl: string) {
       '/v1/auth/otp/resend': {
         post: {
           tags: ['Auth OTP'],
-          summary: 'Resend an Email or SMS OTP challenge (supersedes prior challenge)',
+          summary: 'Resend an Email, SMS or WhatsApp OTP challenge (supersedes prior challenge)',
           security: [{ ApiKeyAuth: [] }],
           requestBody: { required: true, content: { 'application/json': { schema: { $ref: '#/components/schemas/OtpRequest' } } } },
           responses: { '200': { description: 'OTP resent' }, '403': { description: 'Provider disabled' }, '429': { description: 'Cooldown active' } },
@@ -168,7 +178,7 @@ export function buildOpenApiDocument(baseUrl: string) {
       '/v1/auth/otp/verify': {
         post: {
           tags: ['Auth OTP'],
-          summary: 'Verify an Email or SMS OTP atomically (single-use) and establish a session',
+          summary: 'Verify an Email, SMS or WhatsApp OTP atomically (single-use) and establish a session',
           security: [{ ApiKeyAuth: [] }],
           requestBody: { required: true, content: { 'application/json': { schema: { $ref: '#/components/schemas/OtpVerifyRequest' } } } },
           responses: {
@@ -245,6 +255,11 @@ export function buildOpenApiDocument(baseUrl: string) {
       },
       '/v1/auth/logs': {
         get: { tags: ['Auth Admin'], summary: 'Read redacted project authentication audit logs', security: [{ ApiKeyAuth: [] }], responses: { '200': { description: 'Audit logs' } } },
+      },
+      '/v1/auth/otp/{id}/delivery': {
+        get:{tags:['Auth Admin'],summary:'Service key only. Gateway acceptance and Twilio delivery status.',
+          security:[{ApiKeyAuth:[]}],parameters:[{in:'path',name:'id',required:true,schema:{type:'string',format:'uuid'}}],
+          responses:{'200':{description:'Provider reference and status'},'404':{description:'Challenge unavailable'}}}
       },
       '/v1/auth/providers/test': {
         post: { tags: ['Auth Admin'], summary: 'Test configured email or SMS delivery provider health', security: [{ ApiKeyAuth: [] }], responses: { '200': { description: 'Delivery result' }, '503': { description: 'Provider not configured' } } },
@@ -335,3 +350,4 @@ export function buildOpenApiDocument(baseUrl: string) {
     },
   };
 }
+

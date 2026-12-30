@@ -1,3 +1,4 @@
+import { phoneReady, phoneAllowed, readTwilioStatus } from '../utils/messaging.js';
 import { createHash, createHmac, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
@@ -25,7 +26,7 @@ const DEFAULT_SETTINGS = DEFAULT_AUTH_SETTINGS;
 
 const otpRequestSchema = z.object({
   email: z.string().email().optional(),
-  phone: z.string().min(7).max(20).optional(),
+  phone: z.string().trim().regex(/^\+[1-9]\d{7,14}$/).optional(),
   purpose: z
     .enum(['login', 'signup', 'verify_email', 'verify_phone', 'reset', 'change_email', 'change_phone'])
     .optional()
@@ -34,7 +35,7 @@ const otpRequestSchema = z.object({
 
 const otpVerifySchema = z.object({
   email: z.string().email().optional(),
-  phone: z.string().min(7).max(20).optional(),
+  phone: z.string().trim().regex(/^\+[1-9]\d{7,14}$/).optional(),
   code: z.string().regex(/^\d{4,8}$/),
   purpose: z
     .enum(['login', 'signup', 'verify_email', 'verify_phone', 'reset', 'change_email', 'change_phone'])
@@ -49,7 +50,7 @@ const settingsUpdateSchema = z.object({
   otpMaxAttempts: z.number().int().min(3).max(10).optional(),
   otpDailyLimit: z.number().int().min(10).max(100000).optional(),
   emailProvider: z.enum(['resend', 'sendgrid', 'mailgun', 'ses', 'smtp']).optional(),
-  smsProvider: z.enum(['twilio', 'msg91', 'sns']).optional(),
+  smsProvider: z.enum(['twilio', 'msg91', 'whatsapp', 'sns']).optional(),
   dltSenderId: z.string().max(20).optional(),
   dltTemplateId: z.string().max(80).optional(),
   emailTemplateSubject: z.string().max(150).optional(),
@@ -78,11 +79,8 @@ function formatSettings(row: AuthSettingsRow) {
     redirectUrls: Array.isArray(row.redirect_urls) ? row.redirect_urls : [],
     providersEnabled: row.providers_enabled ?? DEFAULT_SETTINGS.providers_enabled,
     providerHealth: {
-      emailConfigured: Boolean(process.env.RESEND_API_KEY || process.env.SENDGRID_API_KEY),
-      smsConfigured: Boolean(
-        (process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_FROM_NUMBER) ||
-          (process.env.MSG91_AUTH_KEY && (row.dlt_sender_id || process.env.MSG91_SENDER_ID))
-      ),
+      emailConfigured: Boolean(row.email_provider === 'resend' ? process.env.RESEND_API_KEY : row.email_provider === 'sendgrid' && process.env.SENDGRID_API_KEY),
+      smsConfigured: phoneAllowed(row.project_id) && phoneReady(row.sms_provider, row.dlt_sender_id, row.dlt_template_id),
     },
   };
 }
@@ -251,7 +249,7 @@ export function registerAuthAdvancedRoutes(
   // ---- OTP Request / Resend / Verify ----
   async function handleOtpIssue(request: any, reply: any) {
     const parsed = otpRequestSchema.safeParse(request.body);
-    if (!parsed.success || (!parsed.data.email && !parsed.data.phone)) {
+    if (!parsed.success || (Boolean(parsed.data.email) === Boolean(parsed.data.phone))) {
       return reply.code(400).send({ error: 'Provide either a valid email or phone number' });
     }
 
@@ -272,47 +270,51 @@ export function registerAuthAdvancedRoutes(
     });
     if (!settings) return;
 
-    // Distributed Postgres daily spending / abuse limit per project
-    const dailyRes = await db.query<{ c: number }>(
-      `SELECT COUNT(*)::int AS c FROM _msb_otp_challenges
-       WHERE project_id = $1 AND created_at > NOW() - INTERVAL '24 hours'`,
-      [projectId]
-    );
-    if ((dailyRes.rows[0]?.c ?? 0) >= settings.otp_daily_limit) {
-      return reply.code(429).send({ error: 'Daily OTP limit reached for this project' });
+    if (channel === 'sms' && !phoneAllowed(projectId)) {
+      return reply.code(503).send({error:'Phone delivery is not provisioned for this project'});
     }
-
-    // Distributed Postgres resend cooldown check per recipient + purpose
-    const recentRes = await db.query<{ created_at: string }>(
-      `SELECT created_at FROM _msb_otp_challenges
-       WHERE project_id = $1 AND recipient = $2 AND purpose = $3
-       ORDER BY created_at DESC LIMIT 1`,
-      [projectId, recipient, purpose]
-    );
-    if (recentRes.rows[0]) {
-      const elapsedSec = (Date.now() - new Date(recentRes.rows[0].created_at).getTime()) / 1000;
-      if (elapsedSec < settings.otp_resend_cooldown_seconds) {
-        const waitSec = Math.ceil(settings.otp_resend_cooldown_seconds - elapsedSec);
-        return reply.code(429).send({
-          error: `Please wait ${waitSec}s before requesting another code`,
-          retryAfterSeconds: waitSec,
-        });
-      }
-    }
-
-    // Supersede any prior unconsumed challenges for same project + recipient + purpose
-    await db.query(
-      `UPDATE _msb_otp_challenges
-       SET superseded_at = NOW()
-       WHERE project_id = $1 AND recipient = $2 AND purpose = $3 AND consumed_at IS NULL AND superseded_at IS NULL`,
-      [projectId, recipient, purpose]
-    );
-
     const code = generateNumericOtp(settings.otp_length);
     const codeHash = hashOtpCode(config.jwtSecret, projectId, recipient, purpose, code);
     const expiresAt = new Date(Date.now() + settings.otp_expiry_seconds * 1000).toISOString();
     const minutes = Math.max(1, Math.round(settings.otp_expiry_seconds / 60));
 
+    // Serialize quota reservations only. Provider I/O runs outside the transaction.
+    const challengeId = randomUUID();
+    const wait = await db.transaction(async tx => {
+      await tx.query('SELECT id FROM _msb_projects WHERE id=$1 FOR UPDATE',[projectId]);
+      const recent = await tx.query<{uses:number;age:number|null}>(`
+        SELECT count(*)::int AS uses,
+          EXTRACT(epoch FROM clock_timestamp()-max(created_at) FILTER (WHERE recipient=$2 AND purpose=$3))::int AS age
+        FROM _msb_otp_challenges WHERE project_id=$1 AND created_at>NOW()-interval '24 hours'`,
+        [projectId,recipient,purpose]);
+      const {uses,age} = recent.rows[0];
+      if (uses >= settings.otp_daily_limit) return -1;
+      if (age !== null && age < settings.otp_resend_cooldown_seconds) return settings.otp_resend_cooldown_seconds-age;
+  
+      await tx.query(
+        `INSERT INTO _msb_otp_challenges
+          (id, project_id, recipient, channel, purpose, code_hash, attempts, max_attempts, delivery_status, request_ip, expires_at)
+         VALUES ($1,$2,$3,$4,$5,$6,0,$7,$8,$9,$10)`,
+        [
+          challengeId,
+          projectId,
+          recipient,
+          channel,
+          purpose,
+          codeHash,
+          settings.otp_max_attempts,
+          'pending',
+          request.ip ?? '',
+          expiresAt,
+        ]
+      );
+  
+      return 0;
+    });
+    if (wait < 0) return reply.code(429).send({error:'Daily OTP limit reached for this project'});
+    if (wait) return reply.header('Retry-After',String(wait)).code(429).send({
+      error: 'Please wait before requesting another code', retryAfterSeconds: wait
+    });
     let delivery;
     if (channel === 'email') {
       const bodyText = settings.email_template_body
@@ -334,30 +336,22 @@ export function registerAuthAdvancedRoutes(
       delivery = await sendSmsMessage({
         provider: settings.sms_provider,
         to: recipient,
-        text: bodyText,
+        text: bodyText, code,
         dltSenderId: settings.dlt_sender_id,
         dltTemplateId: settings.dlt_template_id,
       });
     }
 
-    const challengeId = randomUUID();
-    await db.query(
-      `INSERT INTO _msb_otp_challenges
-        (id, project_id, recipient, channel, purpose, code_hash, attempts, max_attempts, delivery_status, request_ip, expires_at)
-       VALUES ($1,$2,$3,$4,$5,$6,0,$7,$8,$9,$10)`,
-      [
-        challengeId,
-        projectId,
-        recipient,
-        channel,
-        purpose,
-        codeHash,
-        settings.otp_max_attempts,
-        delivery.status,
-        request.ip ?? '',
-        expiresAt,
-      ]
-    );
+    // Never invalidate a usable code on provider failure.
+    await db.transaction(async tx => {
+      await tx.query('UPDATE _msb_otp_challenges SET delivery_status=$2,transport=$3,provider_ref=$4 WHERE id=$1',
+        [challengeId,delivery.status,delivery.provider,delivery.reference ?? null]);
+      if (delivery.delivered) await tx.query(
+        `UPDATE _msb_otp_challenges SET superseded_at=NOW()
+         WHERE project_id=$1 AND recipient=$2 AND purpose=$3 AND id<>$4
+         AND consumed_at IS NULL AND superseded_at IS NULL AND created_at <=
+         (SELECT created_at FROM _msb_otp_challenges WHERE id=$4)`,[projectId,recipient,purpose,challengeId]);
+    });
 
     await recordAuthLog(db, {
       projectId,
@@ -369,9 +363,10 @@ export function registerAuthAdvancedRoutes(
     });
 
     const isProd = Boolean(process.env.VERCEL || process.env.NODE_ENV === 'production');
-    return reply.code(delivery.status === 'configuration_required' ? 503 : 200).send({
-      challengeId,
+    return reply.code(delivery.status === 'configuration_required' ? 503 : delivery.delivered ? 200 : 502).send({
+      ...(delivery.delivered ? {challengeId} : {error:delivery.message}),
       channel,
+      transport: delivery.provider,
       purpose,
       expiresInSeconds: settings.otp_expiry_seconds,
       resendCooldownSeconds: settings.otp_resend_cooldown_seconds,
@@ -387,7 +382,7 @@ export function registerAuthAdvancedRoutes(
 
   app.post('/v1/auth/otp/verify', { preHandler: middleware.requireProjectKey }, async (request, reply) => {
     const parsed = otpVerifySchema.safeParse(request.body);
-    if (!parsed.success || (!parsed.data.email && !parsed.data.phone)) {
+    if (!parsed.success || (Boolean(parsed.data.email) === Boolean(parsed.data.phone))) {
       return reply.code(400).send({ error: 'Recipient and numeric verification code are required' });
     }
 
@@ -412,6 +407,7 @@ export function registerAuthAdvancedRoutes(
        FROM _msb_otp_challenges
        WHERE project_id = $1 AND recipient = $2 AND purpose = $3
          AND consumed_at IS NULL AND superseded_at IS NULL
+         AND delivery_status IN ('sent','dev_inbox')
        ORDER BY created_at DESC LIMIT 1`,
       [projectId, recipient, purpose]
     );
@@ -490,6 +486,12 @@ export function registerAuthAdvancedRoutes(
       user = updated.rows[0];
     }
 
+    if (user.mfa_enabled) {
+      const mfaChallengeToken = signToken({
+        sub:user.id, projectId:user.project_id, email:user.email, role:user.role, type:'mfa_challenge'
+      }, config.jwtSecret, '5m');
+      return reply.send({mfaRequired:true, mfaChallengeToken, factors:['totp','recovery_code']});
+    }
     const tokens = await issueTrackedSession(
       user,
       request.ip ?? '',
@@ -830,7 +832,7 @@ export function registerAuthAdvancedRoutes(
       config.resendApiKey
     );
     await recordAuthLog(db, { projectId, eventType: 'magic_link_requested', recipient: email, ipAddress: request.ip, status: delivery.status });
-    return reply.code(delivery.status === 'configuration_required' ? 503 : 200).send({
+    return reply.code(delivery.status === 'configuration_required' ? 503 : delivery.delivered ? 200 : 502).send({
       sent: delivery.delivered,
       deliveryStatus: delivery.status,
       message: delivery.message,
@@ -869,8 +871,29 @@ export function registerAuthAdvancedRoutes(
     } else if (user.is_disabled) {
       return reply.code(403).send({ error: 'Account has been disabled' });
     }
+    if (user.mfa_enabled) {
+      const mfaChallengeToken = signToken({
+        sub:user.id, projectId:user.project_id, email:user.email, role:user.role, type:'mfa_challenge'
+      }, config.jwtSecret, '5m');
+      return reply.send({mfaRequired:true, mfaChallengeToken, factors:['totp','recovery_code']});
+    }
     const tokens = await issueTrackedSession(user, request.ip ?? '', String(request.headers['user-agent'] ?? ''));
     return reply.send({ verified: true, user: { id: user.id, email: user.email, role: user.role }, ...tokens });
+  });
+
+  // The service key scopes the lookup. Never return the destination, OTP or raw provider body.
+  app.get('/v1/auth/otp/:id/delivery', {preHandler:middleware.requireServiceKey}, async (request,reply)=>{
+    reply.header('Cache-Control','no-store');
+    const id=z.string().uuid().safeParse((request.params as any).id);
+    if (!id.success) return reply.code(400).send({error:'Invalid challenge ID'});
+    const row=(await db.query<{transport:string;provider_ref:string;delivery_status:string}>(
+      'SELECT transport,provider_ref,delivery_status FROM _msb_otp_challenges WHERE id=$1 AND project_id=$2',
+      [id.data,request.project!.id])).rows[0];
+    if (!row) return reply.code(404).send({error:'Challenge unavailable'});
+    const status=row.provider_ref && ['twilio','whatsapp'].includes(row.transport)
+      ? await readTwilioStatus(row.provider_ref) : null;
+    return reply.send({provider:row.transport, providerReference:row.provider_ref,
+      acceptance:row.delivery_status, carrierStatus:status ?? 'unknown'});
   });
 
   // ---- Provider Health & Test Delivery ----
@@ -880,6 +903,8 @@ export function registerAuthAdvancedRoutes(
       .safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: 'channel (email|sms) and to are required' });
     const settings = await getProjectAuthSettings(request.project!.id);
+    if (parsed.data.channel === 'sms' && !phoneAllowed(request.project!.id))
+      return reply.code(503).send({error:'Phone delivery is not provisioned for this project'});
     const delivery = parsed.data.channel === 'email'
       ? await sendEmailMessage(
           { provider: settings.email_provider, to: parsed.data.to, subject: 'Stackwire Provider Test', text: 'Stackwire email provider test successful.' },
@@ -888,11 +913,11 @@ export function registerAuthAdvancedRoutes(
       : await sendSmsMessage({
           provider: settings.sms_provider,
           to: parsed.data.to,
-          text: 'Stackwire SMS provider test successful.',
+          text: 'Stackwire provider test 000000', code:'000000',
           dltSenderId: settings.dlt_sender_id,
           dltTemplateId: settings.dlt_template_id,
         });
-    return reply.code(delivery.status === 'configuration_required' ? 503 : 200).send({ delivery });
+    return reply.code(delivery.status === 'configuration_required' ? 503 : delivery.delivered ? 200 : 502).send({ delivery });
   });
 
   // ---- Auth Audit Logs ----

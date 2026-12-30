@@ -1,6 +1,6 @@
 {
   "name": "my-super-base",
-  "version": "0.9.5",
+  "version": "0.9.6",
   "private": true,
   "workspaces": [
     "apps/*",
@@ -15,3 +15,4 @@
     "build:sdk": "npm run build --workspace=packages/sdk"
   }
 }
+

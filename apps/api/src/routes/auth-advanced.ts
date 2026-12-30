@@ -444,7 +444,7 @@ export function registerAuthAdvancedRoutes(
       `UPDATE _msb_otp_challenges
        SET consumed_at = NOW(), attempts = attempts + 1
        WHERE id = $1 AND consumed_at IS NULL AND superseded_at IS NULL
-       RETURNING id`,
+       AND attempts < max_attempts AND expires_at > NOW() RETURNING id`,
       [ch.id]
     );
     if (!consumed.rows[0]) {
@@ -908,3 +908,4 @@ export function registerAuthAdvancedRoutes(
     return reply.send({ logs: res.rows });
   });
 }
+

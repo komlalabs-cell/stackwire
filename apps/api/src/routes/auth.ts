@@ -98,8 +98,7 @@ async function issueTokens(user: UserRow, jwtSecret: string, db: DbClient) {
       `INSERT INTO _msb_auth_sessions (id, project_id, user_id, refresh_hash, expires_at)
        VALUES ($1, $2, $3, $4, $5)`,
       [sid, user.project_id, user.id, refreshHash, expiresAt]
-    )
-    .catch(() => {});
+    );
   return { accessToken, refreshToken };
 }
 
@@ -259,20 +258,15 @@ export function registerAuthRoutes(
         }
 
         const refreshHash = createHash('sha256').update(parsed.data.refreshToken).digest('hex');
-        const sessRes = await db.query<{ id: string; revoked_at: string | null; expires_at: string }>(
-          `SELECT id, revoked_at, expires_at FROM _msb_auth_sessions
-           WHERE project_id = $1 AND user_id = $2 AND refresh_hash = $3
-           LIMIT 1`,
-          [decoded.projectId, user.id, refreshHash]
+        const consumed = await db.query(
+          `UPDATE _msb_auth_sessions SET revoked_at=NOW()
+           WHERE project_id=$1 AND user_id=$2 AND refresh_hash=$3 AND id=$4
+           AND revoked_at IS NULL AND expires_at>NOW()
+           AND (NOT $5::boolean OR id::text=(SELECT active_session_id FROM _msb_users WHERE id=$2))
+           RETURNING id`,
+          [decoded.projectId,user.id,refreshHash,decoded.sid ?? null,Boolean(request.project!.single_device_auth)]
         );
-        const sess = sessRes.rows[0];
-        if (sess) {
-          if (sess.revoked_at || new Date(sess.expires_at).getTime() <= Date.now()) {
-            return reply.code(401).send({ error: 'Session has been revoked or expired' });
-          }
-          // Rotate refresh token: revoke the consumed session record
-          await db.query(`UPDATE _msb_auth_sessions SET revoked_at = NOW() WHERE id = $1`, [sess.id]);
-        }
+        if (!consumed.rows.length) return reply.code(401).send({error:'Session has been revoked or expired'});
 
         const tokens = await issueTokens(user, config.jwtSecret, db);
         return reply.send({ user: sanitizeUser(user), ...tokens });
@@ -687,3 +681,4 @@ export function registerAuthRoutes(
     }
   );
 }
+

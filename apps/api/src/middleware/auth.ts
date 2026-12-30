@@ -90,16 +90,14 @@ export function createAuthMiddleware(db: DbClient, config: AppConfig) {
       try {
         const decoded = verifyToken(jwtToken, config.jwtSecret);
         if (decoded.type === 'access' && decoded.projectId === project.id) {
-          let sessionValid = true;
-          if (project.single_device_auth && decoded.sid) {
-            const uRes = await db.query<{ active_session_id: string }>(
-              `SELECT active_session_id FROM _msb_users WHERE id = $1 LIMIT 1`,
-              [decoded.sub]
-            );
-            if (!uRes.rows[0] || uRes.rows[0].active_session_id !== decoded.sid) {
-              sessionValid = false;
-            }
-          }
+          const active = await db.query<{active_session_id:string}>(
+            `SELECT u.active_session_id FROM _msb_users u
+             LEFT JOIN _msb_auth_sessions s ON s.user_id=u.id AND s.id=$3
+             WHERE u.id=$1 AND u.project_id=$2 AND NOT u.is_disabled
+             AND s.id IS NOT NULL AND s.revoked_at IS NULL AND s.expires_at>NOW()`,
+            [decoded.sub,project.id,decoded.sid ?? null])
+          const sessionValid = active.rows.length > 0 && (!project.single_device_auth ||
+            Boolean(decoded.sid && active.rows[0].active_session_id===decoded.sid))
           if (sessionValid) {
             request.authUser = {
               id: decoded.sub,
@@ -143,7 +141,7 @@ export function createAuthMiddleware(db: DbClient, config: AppConfig) {
          LEFT JOIN _msb_auth_sessions s ON s.id = $2 AND s.user_id = u.id
          WHERE u.id = $1 AND u.project_id = $3
          LIMIT 1`,
-        [decoded.sub, decoded.sid ?? '', request.project!.id]
+        [decoded.sub, decoded.sid ?? null, request.project!.id]
       );
       const state = userCheck.rows[0];
       if (!state) {
@@ -155,8 +153,8 @@ export function createAuthMiddleware(db: DbClient, config: AppConfig) {
       if (decoded.sid && state.revoked_at) {
         return reply.code(401).send({ error: 'Session has been revoked' });
       }
-      if (request.project!.single_device_auth && !request.authUser) {
-        return reply.code(401).send({ error: 'Session invalidated by another device login' });
+      if (!request.authUser) {
+        return reply.code(401).send({ error: 'Session invalidated or expired' });
       }
       request.authUser = {
         id: decoded.sub,
@@ -176,3 +174,4 @@ export function createAuthMiddleware(db: DbClient, config: AppConfig) {
     requireUserJwt,
   };
 }
+
